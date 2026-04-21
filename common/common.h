@@ -325,6 +325,7 @@ struct common_params_model {
         }
         return paths;
     }
+    bool cache = false; // cache GGUF file in page cache on startup
 
     std::string get_name() const {
         if (!hf_repo.empty()) {
@@ -533,6 +534,7 @@ struct common_params {
 
     struct common_params_model model;
 
+    std::string model_id;                  // custom model identifier for API responses                      // NOLINT
     std::set<std::string> model_alias;     // model aliases                                                 // NOLINT
     std::set<std::string> model_tags;      // model tags (informational, not used for routing)              // NOLINT
     std::string hf_token             = ""; // HF token (aka bearer token)                                   // NOLINT
@@ -728,6 +730,8 @@ struct common_params {
     int models_memory_margin = 0;       // MiB of device memory to keep free when loading models (0 = no memory accounting)
     bool models_autoload = true;        // automatically load models when requested via the router server
     std::string models_preset_hf = "";  // show a warning about remote presets on router loaded (if not empty)
+    std::string models_cache = "";      // cache GGUF files in page cache on startup (comma-separated names; empty = all)
+    std::string kv_cache_mode = "pool"; // KV cache strategy for multi-model: "pool" or "realloc"
 
     bool log_json = false;
 
