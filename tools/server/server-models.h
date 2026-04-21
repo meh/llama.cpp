@@ -85,6 +85,8 @@ struct server_model_meta {
     int stop_timeout = 0; // seconds to wait before force-killing the model instance during shutdown
     mtmd_caps multimodal; // multimodal capabilities
     // bool need_download = false; // whether the model needs to be downloaded before loading // TODO @ngxson: implement this
+    bool hidden = false; // hidden from GET /models, but still accept if requested
+    bool cached = false; // GGUF file is cached in page cache for fast swapping
 
     bool is_ready() const {
         return status == SERVER_MODEL_STATUS_LOADED;
@@ -189,7 +191,8 @@ private:
     common_params base_params;
     std::string bin_path;
     std::vector<std::string> base_env;
-    common_preset base_preset; // base preset from llama-server CLI args
+    common_preset base_preset; // base preset from llama-server CLI args (before first --)
+    std::vector<common_preset> model_presets; // per-model presets (one per -- block)
 
     void update_meta(const std::string & name, const server_model_meta & meta);
 
@@ -238,6 +241,11 @@ public:
     void load(const std::string & name, const load_options & opts);
     void unload(const std::string & name);
     void unload_all();
+
+    // cache a model's GGUF file in page cache (for fast swapping)
+    // these functions are thread-safe
+    void cache(const std::string & name);
+    void cache_all();
 
     struct update_status_args {
         server_model_status status;
@@ -329,6 +337,7 @@ struct server_models_routes {
     server_http_context::handler_t get_router_models_sse;
     server_http_context::handler_t post_router_models;
     server_http_context::handler_t del_router_models;
+    server_http_context::handler_t post_router_models_cache;
 
     // router side handlers for the resumable streaming routes. each resolves the child that owns
     // a conversation through the conv_id -> model map, no probing or fan out
@@ -370,3 +379,6 @@ private:
         std::string content_type;
     };
 };
+
+// Helper to send a successful JSON response
+void res_ok(std::unique_ptr<server_http_res> & res, const json & response_data);

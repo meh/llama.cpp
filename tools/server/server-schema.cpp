@@ -4,6 +4,26 @@
 
 namespace server_schema {
 
+// returns null when the format does not constrain the output
+static json response_format_to_schema(const json & response_format) {
+    const std::string type = json_value(response_format, "type", std::string());
+
+    if (type == "json_object") {
+        return json::object();
+    }
+
+    if (type == "json_schema") {
+        auto wrapper = json_value(response_format, "json_schema", json::object());
+        return json_value(wrapper, "schema", json::object());
+    }
+
+    if (!type.empty() && type != "text") {
+        throw std::invalid_argument("response_format type must be one of \"text\" or \"json_object\", but got: " + type);
+    }
+
+    return json();
+}
+
 //
 // llama.cpp-specific completion schema
 //
@@ -248,15 +268,29 @@ std::vector<std::unique_ptr<field>> make_llama_cmpl_schema(const common_params &
             }
         }));
 
-    // handle both "json_schema" and "grammar"
+    // handle "json_schema", "grammar" and "response_format"
     add((new field_json("json_schema"))
         ->add_alias("grammar")
-        ->set_desc("Set a JSON schema (json_schema) or GBNF grammar string (grammar) for constrained generation. json_schema takes precedence if both are provided")
+        ->add_alias("response_format")
+        ->set_desc("Set a JSON schema (json_schema), a GBNF grammar string (grammar) or an OpenAI response_format for constrained generation. json_schema takes precedence if both are provided")
         ->set_handler([&](field_eval_context & ctx, const json & data) {
             auto & params = ctx.params;
-            if (data.contains("json_schema") && !data.contains("grammar")) {
+
+            json schema;
+            if (!data.contains("grammar")) {
+                if (data.contains("json_schema")) {
+                    schema = json_value(data, "json_schema", json::object());
+                } else if (data.contains("response_format")) {
+                    schema = response_format_to_schema(json_value(data, "response_format", json::object()));
+                }
+            }
+
+            if (!schema.is_null()) {
                 try {
-                    auto schema                  = json_value(data, "json_schema", json::object());
+                    if (schema.is_object() && schema.empty()) {
+                        // an empty schema means any object
+                        schema["type"] = "object";
+                    }
                     SRV_DBG("JSON schema: %s\n", schema.dump(2).c_str());
                     std::string grammar_str      = json_schema_to_grammar(schema);
                     SRV_DBG("Converted grammar: %s\n", grammar_str.c_str());

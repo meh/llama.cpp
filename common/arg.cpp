@@ -764,6 +764,11 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
         std::set<std::string> seen_args;
 
         for (int i = 1; i < argc; i++) {
+            // Stop at -- separator: args after -- are per-model presets, handled by load_from_args
+            if (std::string(argv[i]) == "--") {
+                break;
+            }
+
             const std::string arg_prefix = "--";
 
             std::string arg = argv[i];
@@ -1136,6 +1141,63 @@ static void add_rpc_devices(const std::string & servers) {
     }
 }
 
+// Split argv into base args (before first --) and model-specific args (after each --)
+// Returns: { base_argc, base_argv, vector of {model_argc, model_argv} }
+std::vector<std::pair<int, char **>> split_args_by_separator(int argc, char ** argv) {
+    // First pass: find -- separators and count blocks
+    std::vector<int> separator_indices;
+    for (int i = 1; i < argc; i++) {
+        if (std::string(argv[i]) == "--") {
+            separator_indices.push_back(i);
+        }
+    }
+
+    std::vector<std::pair<int, char **>> blocks;
+
+    if (separator_indices.empty()) {
+        // No separator: everything goes into a single "base" block
+        char ** new_argv = new char *[2];
+        new_argv[0] = argv[0]; // program name
+        new_argv[1] = nullptr;
+        blocks.push_back({1, new_argv});
+        return blocks;
+    }
+
+    // "Before first --" block
+    int base_argc = separator_indices.front(); // argv[0] ... argv[sep_idx-1]
+    if (base_argc > 0) {
+        char ** new_argv = new char *[base_argc + 1];
+        for (int i = 0; i < base_argc; i++) {
+            new_argv[i] = argv[i];
+        }
+        new_argv[base_argc] = nullptr;
+        blocks.push_back({base_argc, new_argv});
+    }
+
+    // Per-block args between separators
+    for (size_t b = 0; b < separator_indices.size(); b++) {
+        int start = separator_indices[b] + 1;
+        int end = (b + 1 < separator_indices.size()) ? separator_indices[b + 1] : argc;
+        int block_argc = end - start;
+        if (block_argc > 0) {
+            char ** new_argv = new char *[block_argc + 1];
+            for (int i = 0; i < block_argc; i++) {
+                new_argv[i] = argv[start + i];
+            }
+            new_argv[block_argc] = nullptr;
+            blocks.push_back({block_argc, new_argv});
+        }
+    }
+
+    return blocks;
+}
+
+void free_split_args_blocks(const std::vector<std::pair<int, char **>> & blocks) {
+    for (const auto & [argc, argv] : blocks) {
+        delete[] argv;
+    }
+}
+
 bool common_params_to_map(int argc, char ** argv, llama_example ex, std::map<common_arg, std::string> & out_map) {
     common_params dummy_params;
     common_params_context ctx_arg = common_params_parser_init(dummy_params, ex, nullptr);
@@ -1161,7 +1223,18 @@ bool common_params_to_map(int argc, char ** argv, llama_example ex, std::map<com
 
     std::set<std::string> seen_args;
 
-    for (int i = 1; i < argc; i++) {
+    // Determine start index: if argv[0] looks like an option (starts with -), start from 0
+    int start_i = 1;
+    if (argc >= 1 && argv[0][0] == '-') {
+        start_i = 0;
+    }
+
+    for (int i = start_i; i < argc; i++) {
+        // Stop at -- separator: args after -- are per-model presets
+        if (std::string(argv[i]) == "--") {
+            break;
+        }
+
         const std::string arg_prefix = "--";
 
         std::string arg = argv[i];
@@ -2985,6 +3058,13 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_ALIAS"));
     add_opt(common_arg(
+        {"--id"}, "STRING",
+        "set custom model id (used in API responses like /models)",
+        [](common_params & params, const std::string & value) {
+            params.model_id = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_ID"));
+    add_opt(common_arg(
         {"--tags"}, "STRING",
         "set model tags, comma-separated (informational, not used for routing)",
         [](common_params & params, const std::string & value) {
@@ -3479,6 +3559,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         {"--chat-template-kwargs"}, "STRING",
         "sets additional params for the json template parser, must be a valid json object string, e.g. '{\"key1\":\"value1\",\"key2\":\"value2\"}'",
         [](common_params & params, const std::string & value) {
+            params.default_template_kwargs.clear();
             auto parsed = json::parse(value);
             for (const auto & item : parsed.items()) {
                 if (item.key() == "enable_thinking") {
@@ -3608,6 +3689,27 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.models_autoload = value;
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_MODELS_AUTOLOAD"));
+    add_opt(common_arg(
+        {"--models-cache"},
+        "for server, cache these model GGUF files in page cache on startup. "
+        "If no argument is given, cache all models.",
+        [](common_params & params) {
+            // No argument: cache all models (empty string)
+            params.models_cache = "";
+            // Also check env var in case it was set
+            const char * env_val = std::getenv("LLAMA_ARG_MODELS_CACHE");
+            if (env_val != nullptr) {
+                params.models_cache = env_val;
+            }
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_MODELS_CACHE"));
+    add_opt(common_arg(
+        {"--kv-cache-mode"}, "MODE",
+        string_format("KV cache strategy for multi-model support: \"pool\" (pre-allocated per-model, default) or \"realloc\" (reallocate on swap)"),
+        [](common_params & params, const std::string & value) {
+            params.kv_cache_mode = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_KV_CACHE_MODE"));
     add_opt(common_arg(
         {"--jinja"},
         {"--no-jinja"},
@@ -4721,6 +4823,18 @@ void common_params_add_preset_options(std::vector<common_arg> & args) {
         "in server router mode, force-kill model instance after this many seconds of graceful shutdown",
         [](common_params &, int) { /* unused */ }
     ).set_env(COMMON_ARG_PRESET_STOP_TIMEOUT).set_preset_only());
+
+    args.push_back(common_arg(
+        {"dedup-cache-models"}, "0|1",
+        "in server router mode, hide a cached model from the model list when this preset resolves to the same model file",
+        [](common_params &, const std::string &) { /* unused */ }
+    ).set_env(COMMON_ARG_PRESET_DEDUP_CACHE_MODELS).set_preset_only());
+
+    args.push_back(common_arg(
+        {"cache-on-startup"}, "NAME",
+        "cache this model's GGUF file in page cache on startup (for fast swapping)",
+        [](common_params &, const std::string &) { /* unused */ }
+    ).set_env(COMMON_ARG_PRESET_CACHE_ON_STARTUP).set_preset_only());
 
     // args.push_back(common_arg(
     //     {"pin"},

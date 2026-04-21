@@ -11,8 +11,10 @@
 #include <memory>
 
 // pseudo-env variable to identify preset-only arguments
-#define COMMON_ARG_PRESET_LOAD_ON_STARTUP "__PRESET_LOAD_ON_STARTUP"
-#define COMMON_ARG_PRESET_STOP_TIMEOUT    "__PRESET_STOP_TIMEOUT"
+#define COMMON_ARG_PRESET_LOAD_ON_STARTUP    "__PRESET_LOAD_ON_STARTUP"
+#define COMMON_ARG_PRESET_STOP_TIMEOUT       "__PRESET_STOP_TIMEOUT"
+#define COMMON_ARG_PRESET_DEDUP_CACHE_MODELS "__PRESET_DEDUP_CACHE_MODELS"
+#define COMMON_ARG_PRESET_CACHE_ON_STARTUP   "__PRESET_CACHE_ON_STARTUP"
 
 //
 // CLI argument parsing
@@ -151,3 +153,8 @@ void common_models_handler_apply(common_models_handler & handler, common_params 
 
 // initialize argument parser context - used by test-arg-parser and preset
 common_params_context common_params_parser_init(common_params & params, llama_example ex, void(*print_usage)(int, char **) = nullptr);
+
+// Split argv by -- separator into base block + per-model blocks
+// Returns vector of {argc, argv} pairs. Caller must free with free_split_args_blocks.
+std::vector<std::pair<int, char **>> split_args_by_separator(int argc, char ** argv);
+void free_split_args_blocks(const std::vector<std::pair<int, char **>> & blocks);
