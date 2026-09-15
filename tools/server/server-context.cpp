@@ -14,6 +14,7 @@
 #include "server-stream.h"
 #include "server-model-manager.h"
 
+#include "arg.h"
 #include "build-info.h"
 #include "common.h"
 #include "fit.h"
@@ -1259,6 +1260,10 @@ private:
     // this may also be called to resume from sleeping state
     bool load_model(common_params & params) {
         std::lock_guard<std::recursive_mutex> lk(model_mtx);
+
+        // a per-model preset is applied after the args are parsed, so the
+        // overrides it adds still need their terminators restored
+        common_params_fit_overrides(params);
 
         load_progress_data load_progress_text  (this, "text_model");
         load_progress_data load_progress_mmproj(this, "mmproj_model");

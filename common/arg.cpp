@@ -786,6 +786,37 @@ static void common_params_apply_system_config(common_params & params, llama_exam
     }
 }
 
+void common_params_fit_overrides(common_params & params) {
+    // a preset applied after parsing appends behind the terminators added here,
+    // so drop them first and put them back
+    auto & tbo = params.tensor_buft_overrides;
+    tbo.erase(
+        std::remove_if(tbo.begin(), tbo.end(),
+            [](const llama_model_tensor_buft_override & cur) { return cur.pattern == nullptr; }),
+        tbo.end());
+
+    // pad tensor_buft_overrides for llama_params_fit:
+    const size_t ntbo = llama_max_tensor_buft_overrides();
+    while (tbo.size() < ntbo) {
+        tbo.push_back({nullptr, nullptr});
+    }
+
+    if (!tbo.empty() && tbo.back().pattern != nullptr) {
+        tbo.push_back({nullptr, nullptr});
+    }
+
+    auto & kvo = params.kv_overrides;
+    kvo.erase(
+        std::remove_if(kvo.begin(), kvo.end(),
+            [](const llama_model_kv_override & cur) { return cur.key[0] == 0; }),
+        kvo.end());
+
+    if (!kvo.empty()) {
+        kvo.emplace_back();
+        kvo.back().key[0] = 0;
+    }
+}
+
 static bool common_params_parse_ex(int argc, char ** argv, common_params_context & ctx_arg) {
     common_params & params = ctx_arg.params;
 
@@ -962,22 +993,13 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
         }
     }
 
-    if (!params.kv_overrides.empty()) {
-        params.kv_overrides.emplace_back();
-        params.kv_overrides.back().key[0] = 0;
-    }
-
     const bool mcp_enabled = !params.mcp_servers_config.empty() || !params.mcp_servers_json.empty();
     if ((!params.server_tools.empty() || mcp_enabled || params.ui_mcp_proxy) && !params.cors_origins_explicit) {
         LOG_WRN("server tools, MCP servers or MCP proxy are enabled, using localhost as default CORS origin (change via --cors-origins)\n");
         params.cors_origins = "localhost";
     }
 
-    // pad tensor_buft_overrides for llama_params_fit:
-    const size_t ntbo = llama_max_tensor_buft_overrides();
-    while (params.tensor_buft_overrides.size() < ntbo) {
-        params.tensor_buft_overrides.push_back({nullptr, nullptr});
-    }
+    common_params_fit_overrides(params);
 
     if (!params.speculative.draft.tensor_buft_overrides.empty()) {
         params.speculative.draft.tensor_buft_overrides.push_back({nullptr, nullptr});
