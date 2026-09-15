@@ -7,7 +7,10 @@
 #include <nlohmann/json_fwd.hpp>
 
 #include <cstddef>
+#include <atomic>
 #include <memory>
+#include <shared_mutex>
+#include <mutex>
 #include <set>
 
 class server_model_manager; // forward declaration
@@ -101,8 +104,11 @@ struct server_context {
     // Blocks until all slots are idle before destroying
     void unload_current_model();
 
-    // Post a model swap task to the queue (async, non-blocking)
-    void post_swap(const common_params & params);
+    // swap the model from the main loop; blocks until the swap is done
+    bool post_swap(const common_params & params);
+
+    // pin the loaded model while a handler uses it; a swap waits for these to drain
+    std::shared_lock<std::shared_mutex> lock_model_use();
 
     // Check if a model is currently loaded
     bool has_model_loaded() const;
@@ -156,9 +162,19 @@ struct server_routes {
     void init_routes();
     void set_model_manager(server_model_manager * mm) { model_manager = mm; }
 
-    // note: this is not thread-safe and can only when ctx_http.is_ready is false
     void update_meta(const server_context & ctx_server) {
-        this->meta = std::make_unique<server_context_meta>(ctx_server.get_meta());
+        meta_store(ctx_server.get_meta());
+    }
+
+    // a model swap can replace the metadata while another request reads it, so
+    // readers take a snapshot and writers publish a new one
+    std::shared_ptr<const server_context_meta> meta_ref() const {
+        return std::atomic_load(&meta);
+    }
+
+    void meta_store(server_context_meta m) {
+        std::atomic_store(&meta, std::shared_ptr<const server_context_meta>(
+                    std::make_shared<const server_context_meta>(std::move(m))));
     }
 
     // handlers using lambda function, so that they can capture `this` without `std::bind`
@@ -194,7 +210,10 @@ struct server_routes {
     json get_model_info() const;
 
 private:
+    // the caller passes its own response, so the model pin taken by select_model
+    // stays with the request instead of being dropped here
     std::unique_ptr<server_res_generator> handle_completions_impl(
+            std::unique_ptr<server_res_generator> res,
             const server_http_req & req,
             server_task_type type,
             const json & data,
@@ -203,11 +222,11 @@ private:
     std::unique_ptr<server_res_generator> handle_slots_save(const server_http_req & req, int id_slot);
     std::unique_ptr<server_res_generator> handle_slots_restore(const server_http_req & req, int id_slot);
     std::unique_ptr<server_res_generator> handle_slots_erase(const server_http_req &, int id_slot);
-    std::unique_ptr<server_res_generator> handle_embeddings_impl(const server_http_req & req, task_response_type res_type);
+    std::unique_ptr<server_res_generator> handle_embeddings_impl(std::unique_ptr<server_res_generator> res, const server_http_req & req, task_response_type res_type);
     std::unique_ptr<server_res_generator> handle_count_tokens(const llama_vocab * vocab, mtmd_context * mctx, const server_http_req & req, task_response_type res_type);
 
-    // using unique_ptr to allow late initialization of const
-    std::unique_ptr<const server_context_meta> meta;
+    // late-initialized; always read through meta_ref() / written through meta_store()
+    std::shared_ptr<const server_context_meta> meta;
 
     const common_params & params;
     const server_context_impl & ctx_server;
@@ -220,5 +239,9 @@ private:
     server_response & queue_results;
     std::unique_ptr<server_res_generator> create_response(bool bypass_sleep = false);
 
-    std::function<void(const std::string &)> swap_if_needed_fn;
+    // resolves the "model" field of a request; fills res and returns false when unknown
+    bool select_model(const json & body, server_res_generator & res, std::string & name_out);
+
+    // makes the requested model the loaded one; false when it could not be loaded
+    std::function<bool(const std::string &)> swap_if_needed_fn;
 };

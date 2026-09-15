@@ -9,54 +9,47 @@
 //
 
 server_model_manager::server_model_manager(int models_max, bool models_autoload)
-    : models_max_(models_max), models_autoload_(models_autoload) {
+    : models_max(models_max), models_autoload(models_autoload) {
 }
 
-void server_model_manager::add_model(server_model_info&& info) {
-    std::lock_guard<std::mutex> lk(mutex_);
+void server_model_manager::add_model(server_model_info && info) {
+    std::lock_guard<std::mutex> lk(mutex);
 
-    if (mapping_.find(info.name) != mapping_.end()) {
+    if (mapping.find(info.name) != mapping.end()) {
         SRV_WRN("model '%s' already registered, skipping\n", info.name.c_str());
         return;
     }
 
-    // parse aliases from comma-separated string
-    std::string alias_str;
-    // alias is stored in the info struct already from preset parsing
-    std::set<std::string> new_aliases;
+    std::set<std::string> stripped;
     for (const auto & alias : info.aliases) {
-        new_aliases.insert(string_strip(alias));
+        stripped.insert(string_strip(alias));
     }
-    info.aliases = std::move(new_aliases);
+    info.aliases = std::move(stripped);
 
-    std::string registered_name = info.name;
-    mapping_[registered_name] = std::move(info);
-    SRV_INF("registered model '%s'\n", registered_name.c_str());
+    const std::string name = info.name;
+    mapping[name] = std::move(info);
+    SRV_INF("registered model '%s'\n", name.c_str());
 }
 
-bool server_model_manager::has_model(const std::string& name) const {
-    std::lock_guard<std::mutex> lk(mutex_);
-    return resolve_model_name(name) != "";
+bool server_model_manager::has_model(const std::string & name) const {
+    std::lock_guard<std::mutex> lk(mutex);
+    return !resolve_model_name(name).empty();
 }
 
-std::optional<server_model_info> server_model_manager::get_meta(const std::string& name) const {
-    std::lock_guard<std::mutex> lk(mutex_);
-    std::string canonical = resolve_model_name(name);
-    if (canonical.empty()) {
+std::optional<server_model_info> server_model_manager::get_meta(const std::string & name) const {
+    std::lock_guard<std::mutex> lk(mutex);
+    auto it = mapping.find(resolve_model_name(name));
+    if (it == mapping.end()) {
         return std::nullopt;
     }
-    auto it = mapping_.find(canonical);
-    if (it != mapping_.end()) {
-        return it->second;
-    }
-    return std::nullopt;
+    return it->second;
 }
 
 std::vector<server_model_info> server_model_manager::get_all_meta() const {
-    std::lock_guard<std::mutex> lk(mutex_);
+    std::lock_guard<std::mutex> lk(mutex);
     std::vector<server_model_info> result;
-    result.reserve(mapping_.size());
-    for (const auto& [name, info] : mapping_) {
+    result.reserve(mapping.size());
+    for (const auto & [name, info] : mapping) {
         if (!name.empty()) {
             result.push_back(info);
         }
@@ -64,270 +57,267 @@ std::vector<server_model_info> server_model_manager::get_all_meta() const {
     return result;
 }
 
-void server_model_manager::set_model_path(const std::string& name, const std::string& path) {
-    std::lock_guard<std::mutex> lk(mutex_);
-    auto it = mapping_.find(name);
-    if (it != mapping_.end()) {
+void server_model_manager::set_model_path(const std::string & name, const std::string & path) {
+    std::lock_guard<std::mutex> lk(mutex);
+    auto it = mapping.find(name);
+    if (it != mapping.end()) {
         it->second.model_path = path;
     }
 }
 
-bool server_model_manager::ensure_model_ready(const std::string& name, server_context& ctx, common_params params) {
-    std::unique_lock<std::mutex> lk(mutex_);
+bool server_model_manager::at_capacity() const {
+    if (models_max <= 0) {
+        return false;
+    }
 
-    std::string canonical = resolve_model_name(name);
+    size_t n_active = 0;
+    for (const auto & [name, info] : mapping) {
+        if (info.is_running()) {
+            n_active++;
+        }
+    }
+
+    return n_active >= (size_t) models_max;
+}
+
+bool server_model_manager::ensure_model_ready(const std::string & name, server_context & ctx, common_params params) {
+    return ensure_ready(name, ctx, std::move(params), models_autoload);
+}
+
+bool server_model_manager::load(const std::string & name, server_context & ctx, common_params params) {
+    // an explicit load is always allowed, autoload only gates the request path
+    return ensure_ready(name, ctx, std::move(params), true);
+}
+
+bool server_model_manager::ensure_ready(const std::string & name, server_context & ctx, common_params params, bool allow_load) {
+    std::unique_lock<std::mutex> lk(mutex);
+
+    const std::string canonical = resolve_model_name(name);
     if (canonical.empty()) {
         SRV_ERR("model '%s' not found\n", name.c_str());
         return false;
     }
 
-    auto& info = mapping_[canonical];
+    while (true) {
+        auto & info = mapping[canonical];
 
-    // Already loaded? Update last_used and return
-    if (info.status == SERVER_MODEL_STATUS_LOADED) {
-        info.last_used = ggml_time_ms();
-        return true;
-    }
-
-    // Currently loading? Wait for it
-    if (info.status == SERVER_MODEL_STATUS_LOADING) {
-        // Release lock and wait
-        cv_.wait(lk, [&info]() {
-            return info.status != SERVER_MODEL_STATUS_LOADING;
-        });
-        // After wait, check if still loaded
         if (info.status == SERVER_MODEL_STATUS_LOADED) {
+            info.last_used = ggml_time_ms();
             return true;
         }
-        // If failed, fall through to retry
-        SRV_WRN("model '%s' loading failed, retrying...\n", canonical.c_str());
-    }
 
-    // Need to load - check capacity
-    if (models_max_ > 0) {
-        size_t count_active = 0;
-        for (const auto& m : mapping_) {
-            if (m.second.is_running()) {
-                count_active++;
+        if (info.status == SERVER_MODEL_STATUS_LOADING) {
+            cv.wait(lk, [this, &canonical]() {
+                auto it = mapping.find(canonical);
+                return it == mapping.end() || it->second.status != SERVER_MODEL_STATUS_LOADING;
+            });
+            // the model may now be loaded, gone, or failed - re-check from the top
+            if (mapping.find(canonical) == mapping.end()) {
+                return false;
             }
-        }
-        if (count_active >= (size_t)models_max_) {
-            // Evict LRU
-            std::string lru = find_lru_model();
-            if (!lru.empty()) {
-                SRV_INF("models_max limit reached, unloading LRU model '%s'\n", lru.c_str());
-                // Release lock for unload (which will re-acquire)
-                lk.unlock();
-                unload(lru, ctx);
-                lk.lock();
-                // Re-check capacity
-                count_active = 0;
-                for (const auto& m : mapping_) {
-                    if (m.second.is_running()) {
-                        count_active++;
-                    }
-                }
-                if (count_active >= (size_t)models_max_) {
-                    SRV_INF("still at models_max limit after LRU eviction\n", nullptr);
-                    return false;
-                }
+            if (mapping[canonical].status == SERVER_MODEL_STATUS_LOADING) {
+                continue;
             }
+            if (mapping[canonical].status == SERVER_MODEL_STATUS_LOADED) {
+                mapping[canonical].last_used = ggml_time_ms();
+                return true;
+            }
+            SRV_WRN("model '%s' failed to load, retrying\n", canonical.c_str());
         }
-    }
 
-    // Load the model
-    load_locked(canonical, ctx, std::move(params));
-    return true;
+        if (!allow_load) {
+            SRV_ERR("model '%s' is not loaded and autoload is disabled\n", canonical.c_str());
+            return false;
+        }
+
+        if (at_capacity()) {
+            const std::string lru = find_lru_model();
+            if (lru.empty() || lru == canonical) {
+                SRV_ERR("%s", "models_max reached and no model can be evicted\n");
+                return false;
+            }
+
+            SRV_INF("models_max reached, unloading LRU model '%s'\n", lru.c_str());
+            lk.unlock();
+            unload(lru, ctx);
+            lk.lock();
+
+            // another thread may have taken the freed slot, or loaded this model
+            continue;
+        }
+
+        return load_locked(lk, canonical, ctx, std::move(params));
+    }
 }
 
-void server_model_manager::load(const std::string& name, server_context& ctx, common_params params) {
-    std::unique_lock<std::mutex> lk(mutex_);
+bool server_model_manager::load_locked(std::unique_lock<std::mutex> & lk, const std::string & name, server_context & ctx, common_params params) {
+    {
+        auto & info = mapping[name];
+        info.status = SERVER_MODEL_STATUS_LOADING;
+        info.last_used = ggml_time_ms();
 
-    std::string canonical = resolve_model_name(name);
-    if (canonical.empty()) {
-        SRV_ERR("model '%s' not found\n", name.c_str());
-        return;
-    }
-
-    auto& info = mapping_[canonical];
-    if (info.status == SERVER_MODEL_STATUS_LOADED) {
-        SRV_INF("model '%s' already loaded\n", canonical.c_str());
-        return;
-    }
-
-    // Check capacity
-    if (models_max_ > 0) {
-        size_t count_active = 0;
-        for (const auto& m : mapping_) {
-            if (m.second.is_running()) {
-                count_active++;
-            }
+        // the preset is applied here and nowhere else, so repeated options cannot stack up
+        if (!info.preset.options.empty()) {
+            info.preset.apply_to_params(params);
         }
-        if (count_active >= (size_t)models_max_) {
-            // Evict LRU
-            std::string lru = find_lru_model();
-            if (!lru.empty()) {
-                SRV_INF("models_max limit reached, unloading LRU model '%s'\n", lru.c_str());
-                lk.unlock();
-                unload(lru, ctx);
-                lk.lock();
-            }
-        }
+        params.model.path = info.model_path;
     }
 
-    load_locked(canonical, ctx, std::move(params));
-}
-
-void server_model_manager::load_locked(const std::string& name, server_context& ctx, common_params params) {
-    auto& info = mapping_[name];
-    info.status = SERVER_MODEL_STATUS_LOADING;
-    info.last_used = ggml_time_ms();
-
-    // Apply model preset to params (e.g. --reasoning, --chat-template-kwargs, etc.)
-    // This is a safety net: the caller may have already applied the preset,
-    // but we ensure it's applied here if the caller didn't.
-    if (!info.preset.options.empty()) {
-        info.preset.apply_to_params(params);
-    }
-
-    // Use this model's path, not the global params path
-    std::string saved_path = params.model.path;
-    params.model.path = info.model_path;
     SRV_INF("loading model '%s' (path: %s)\n", name.c_str(), params.model.path.c_str());
 
-    // Call server_context's swap_model which handles the actual loading
-    bool success = ctx.swap_model(params);
+    // the load is slow, so the table must not stay locked while it runs
+    lk.unlock();
+    bool success;
+    {
+        std::lock_guard<std::mutex> lk_ctx(mutex_ctx);
+        success = ctx.post_swap(params);
+    }
+    lk.lock();
 
-    // Restore the global params path
-    params.model.path = saved_path;
+    auto it = mapping.find(name);
+    if (it == mapping.end()) {
+        cv.notify_all();
+        return false;
+    }
 
     if (success) {
-        info.status = SERVER_MODEL_STATUS_LOADED;
-        SRV_INF("model '%s' loaded successfully\n", name.c_str());
+        // ctx holds one model at a time, so the swap dropped whatever was loaded before
+        for (auto & [other, other_info] : mapping) {
+            if (other != name && other_info.is_running()) {
+                other_info.status = SERVER_MODEL_STATUS_UNLOADED;
+                other_info.last_used = 0;
+            }
+        }
+
+        it->second.status = SERVER_MODEL_STATUS_LOADED;
+        it->second.exit_code = 0;
+        SRV_INF("model '%s' loaded\n", name.c_str());
     } else {
-        info.status = SERVER_MODEL_STATUS_UNLOADED;
-        info.exit_code = 1;
+        it->second.status = SERVER_MODEL_STATUS_UNLOADED;
+        it->second.exit_code = 1;
         SRV_ERR("model '%s' failed to load\n", name.c_str());
     }
 
-    cv_.notify_all();
+    cv.notify_all();
+
+    return success;
 }
 
-void server_model_manager::unload(const std::string& name, server_context& ctx) {
-    std::lock_guard<std::mutex> lk(mutex_);
+void server_model_manager::unload(const std::string & name, server_context & ctx) {
+    std::string model_path;
 
-    std::string canonical = resolve_model_name(name);
-    if (canonical.empty()) {
-        SRV_WRN("model '%s' not found, nothing to unload\n", name.c_str());
-        return;
+    {
+        std::lock_guard<std::mutex> lk(mutex);
+
+        const std::string canonical = resolve_model_name(name);
+        if (canonical.empty()) {
+            SRV_WRN("model '%s' not found, nothing to unload\n", name.c_str());
+            return;
+        }
+
+        auto & info = mapping[canonical];
+        if (!info.is_running()) {
+            SRV_WRN("model '%s' is not running, nothing to unload\n", canonical.c_str());
+            return;
+        }
+
+        SRV_INF("unloading model '%s'\n", canonical.c_str());
+        info.status = SERVER_MODEL_STATUS_UNLOADED;
+        info.last_used = 0;
+        info.exit_code = 0;
+
+        model_path = info.model_path;
     }
 
-    auto& info = mapping_[canonical];
-    if (!info.is_running()) {
-        SRV_WRN("model '%s' is not running, nothing to unload\n", canonical.c_str());
-        return;
-    }
-
-    SRV_INF("unloading model '%s'\n", canonical.c_str());
-    info.status = SERVER_MODEL_STATUS_UNLOADED;
-    info.last_used = 0;
-
-    // Only destroy the model in ctx_server if this model is the one currently loaded.
-    // Without this guard, unloading any model marked LOADED would destroy whatever
-    // ctx_server happens to hold (which may be a different model).
-    if (ctx.has_model_loaded() && ctx.get_current_model_path() == info.model_path) {
-        ctx.unload_current_model();
-    }
-
-    cv_.notify_all();
-}
-
-void server_model_manager::unload_locked(const std::string& name) {
-    auto it = mapping_.find(name);
-    if (it == mapping_.end()) {
-        return;
-    }
-    it->second.status = SERVER_MODEL_STATUS_UNLOADED;
-    it->second.last_used = 0;
-    it->second.exit_code = 0;
-}
-
-void server_model_manager::unload_all(server_context& ctx) {
-    std::lock_guard<std::mutex> lk(mutex_);
-
-    for (auto& [name, info] : mapping_) {
-        if (info.is_running()) {
-            SRV_INF("unloading model '%s'\n", name.c_str());
-            info.status = SERVER_MODEL_STATUS_UNLOADED;
-            info.last_used = 0;
+    {
+        std::lock_guard<std::mutex> lk_ctx(mutex_ctx);
+        // only tear down server_context if it still holds this model, otherwise
+        // unloading one model would destroy whatever else was swapped in
+        if (ctx.has_model_loaded() && ctx.get_current_model_path() == model_path) {
+            ctx.unload_current_model();
         }
     }
-    ctx.unload_current_model();
+
+    cv.notify_all();
 }
 
-std::vector<std::string> server_model_manager::unload_all_running(server_context& ctx) {
-    std::lock_guard<std::mutex> lk(mutex_);
+void server_model_manager::unload_all(server_context & ctx) {
+    unload_all_running(ctx);
+}
 
+std::vector<std::string> server_model_manager::unload_all_running(server_context & ctx) {
     std::vector<std::string> unloaded;
-    for (auto& [name, info] : mapping_) {
-        if (info.is_running()) {
-            SRV_INF("unloading model '%s'\n", name.c_str());
-            info.status = SERVER_MODEL_STATUS_UNLOADED;
-            info.last_used = 0;
-            unloaded.push_back(name);
+
+    {
+        std::lock_guard<std::mutex> lk(mutex);
+        for (auto & [name, info] : mapping) {
+            if (info.is_running()) {
+                SRV_INF("unloading model '%s'\n", name.c_str());
+                info.status = SERVER_MODEL_STATUS_UNLOADED;
+                info.last_used = 0;
+                info.exit_code = 0;
+                unloaded.push_back(name);
+            }
+        }
+        last_unloaded = unloaded;
+    }
+
+    {
+        std::lock_guard<std::mutex> lk_ctx(mutex_ctx);
+        if (ctx.has_model_loaded()) {
+            ctx.unload_current_model();
         }
     }
-    if (ctx.has_model_loaded()) {
-        ctx.unload_current_model();
-    }
-    last_unloaded_ = unloaded;
-    cv_.notify_all();
+
+    cv.notify_all();
+
     return unloaded;
 }
 
 std::vector<std::string> server_model_manager::take_last_unloaded() {
-    std::lock_guard<std::mutex> lk(mutex_);
-    return std::move(last_unloaded_);
+    std::lock_guard<std::mutex> lk(mutex);
+    return std::move(last_unloaded);
 }
 
-void server_model_manager::wait_until_loading_finished(const std::string& name) {
-    std::unique_lock<std::mutex> lk(mutex_);
-    std::string canonical = resolve_model_name(name);
-    if (canonical.empty()) {
-        return;
-    }
+void server_model_manager::cache(const std::string & name) {
+    std::string canonical;
+    std::string model_path;
 
-    cv_.wait(lk, [&canonical, this]() {
-        auto it = mapping_.find(canonical);
-        if (it == mapping_.end()) {
-            return true;
+    {
+        std::lock_guard<std::mutex> lk(mutex);
+
+        canonical = resolve_model_name(name);
+        if (canonical.empty()) {
+            SRV_WRN("model '%s' not found, skipping cache\n", name.c_str());
+            return;
         }
-        return it->second.status != SERVER_MODEL_STATUS_LOADING;
-    });
-}
 
-void server_model_manager::cache(const std::string& name) {
-    std::string canonical = resolve_model_name(name);
-    if (canonical.empty()) {
-        SRV_WRN("model '%s' not found, skipping cache\n", name.c_str());
-        return;
+        auto & info = mapping[canonical];
+        if (info.model_path.empty()) {
+            SRV_WRN("model '%s' has no model path, skipping cache\n", canonical.c_str());
+            return;
+        }
+        if (info.cached) {
+            SRV_INF("model '%s' already cached\n", canonical.c_str());
+            return;
+        }
+
+        model_path = info.model_path;
     }
 
-    std::lock_guard<std::mutex> lk(mutex_);
-    auto& info = mapping_[canonical];
-    if (info.model_path.empty()) {
-        SRV_WRN("model '%s' has no model path, skipping cache\n", canonical.c_str());
-        return;
-    }
-    if (info.cached) {
-        SRV_INF("model '%s' already cached\n", canonical.c_str());
-        return;
+    SRV_INF("caching model '%s' (path: %s)\n", canonical.c_str(), model_path.c_str());
+    const bool ok = cache_model_file(model_path);
+
+    {
+        std::lock_guard<std::mutex> lk(mutex);
+        auto it = mapping.find(canonical);
+        if (it != mapping.end()) {
+            it->second.cached = ok;
+        }
     }
 
-    SRV_INF("caching model '%s' (path: %s)\n", canonical.c_str(), info.model_path.c_str());
-    info.cached = cache_model_file(info.model_path);
-    if (info.cached) {
-        SRV_INF("model '%s' cached successfully\n", canonical.c_str());
+    if (ok) {
+        SRV_INF("model '%s' cached\n", canonical.c_str());
     } else {
         SRV_WRN("failed to cache model '%s'\n", canonical.c_str());
     }
@@ -336,33 +326,35 @@ void server_model_manager::cache(const std::string& name) {
 void server_model_manager::cache_all() {
     std::vector<std::string> names;
     {
-        std::lock_guard<std::mutex> lk(mutex_);
-        for (const auto& [name, info] : mapping_) {
+        std::lock_guard<std::mutex> lk(mutex);
+        for (const auto & [name, info] : mapping) {
             if (!name.empty() && !info.model_path.empty() && !info.cached) {
                 names.push_back(name);
             }
         }
     }
-    for (const auto& name : names) {
+
+    for (const auto & name : names) {
         cache(name);
     }
 }
 
-std::optional<common_preset> server_model_manager::get_preset(const std::string& name) const {
-    std::lock_guard<std::mutex> lk(mutex_);
-    std::string canonical = resolve_model_name(name);
-    if (canonical.empty()) {
-        return std::nullopt;
-    }
-    auto it = mapping_.find(canonical);
-    if (it == mapping_.end()) {
+std::optional<common_preset> server_model_manager::get_preset(const std::string & name) const {
+    std::lock_guard<std::mutex> lk(mutex);
+    auto it = mapping.find(resolve_model_name(name));
+    if (it == mapping.end()) {
         return std::nullopt;
     }
     return it->second.preset;
 }
 
-void server_model_manager::unload_lru(server_context& ctx) {
-    std::string lru = find_lru_model();
+void server_model_manager::unload_lru(server_context & ctx) {
+    std::string lru;
+    {
+        std::lock_guard<std::mutex> lk(mutex);
+        lru = find_lru_model();
+    }
+
     if (!lru.empty()) {
         unload(lru, ctx);
     }
@@ -372,8 +364,12 @@ std::string server_model_manager::find_lru_model() const {
     std::string lru_name;
     int64_t lru_last_used = INT64_MAX;
 
-    for (const auto& [name, info] : mapping_) {
-        if (info.is_running() && info.last_used < lru_last_used) {
+    for (const auto & [name, info] : mapping) {
+        // a model that is still loading has no meaningful last_used yet
+        if (info.status != SERVER_MODEL_STATUS_LOADED) {
+            continue;
+        }
+        if (info.last_used < lru_last_used) {
             lru_name = name;
             lru_last_used = info.last_used;
         }
@@ -382,15 +378,13 @@ std::string server_model_manager::find_lru_model() const {
     return lru_name;
 }
 
-std::string server_model_manager::resolve_model_name(const std::string& name) const {
-    // 1. Exact match by canonical name
-    auto it = mapping_.find(name);
-    if (it != mapping_.end()) {
+std::string server_model_manager::resolve_model_name(const std::string & name) const {
+    auto it = mapping.find(name);
+    if (it != mapping.end()) {
         return it->first;
     }
 
-    // 2. Exact match by alias
-    for (const auto& [canonical, info] : mapping_) {
+    for (const auto & [canonical, info] : mapping) {
         if (info.aliases.count(name) > 0) {
             return canonical;
         }
