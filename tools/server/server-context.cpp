@@ -1704,12 +1704,8 @@ private:
     // Swap to a new model: destroy current model, wait for idle, load new model
     // Returns true on success
     bool swap_model(const common_params & params) {
-        // First, destroy the current model (if not already destroyed by caller)
-        if (llama_init) {
-            destroy();
-        }
-
-        // Wait for all slots to be idle
+        // the slots must be idle before the teardown below, or an in-flight decode
+        // keeps running against a freed model
         SRV_INF("%s", "waiting for all slots to be idle before model swap\n");
         int wait_count = 0;
         while (true) {
@@ -1731,6 +1727,10 @@ private:
                 SRV_ERR("%s", "timeout waiting for slots to be idle\n");
                 return false;
             }
+        }
+
+        if (llama_init) {
+            destroy();
         }
 
         // Now load the new model
@@ -5553,7 +5553,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
             task.params = server_schema::eval_llama_cmpl_schema(
                     ctx_server.vocab,
                     params,
-                    meta->logit_bias_eog,
+                    meta_ref()->logit_bias_eog,
                     data);
 
             task.apply_chat_session(chat_session);
@@ -5564,7 +5564,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
             // OAI-compat
             task.params.res_type          = res_type;
             task.params.oaicompat_cmpl_id = completion_id;
-            task.params.oaicompat_model   = json_value(data, "model", meta->model_name);
+            task.params.oaicompat_model   = json_value(data, "model", meta_ref()->model_name);
 
             // prepare child tasks
             if (task.params.n_cmpl > 1) {
@@ -5908,7 +5908,7 @@ static json get_res_props(const server_context_meta & meta, const common_params 
 }
 
 json server_routes::get_model_info() const {
-    return get_res_model_info(*meta);
+    return get_res_model_info(*meta_ref());
 }
 
 // body of /tts and /v1/audio/speech; multipart form fields arrive as strings, the numeric and boolean params get their types back
@@ -5934,69 +5934,71 @@ server_context_meta server_routes::get_ctx_meta() const {
     return ctx_server_ref.get_meta();
 }
 
-// Helper to resolve model from request and ensure it's loaded
-// Returns nullptr on error (response already set), or the resolved model name
-static std::string resolve_model_from_request(
-        const json & body,
-        server_model_manager * model_manager,
-        const std::string & fallback_model_name,
-        std::unique_ptr<server_http_res> & error_res) {
-    std::string model_name = json_value(body, "model", std::string());
+// resolve the "model" field of a request and make it the loaded model
+// on failure the response is filled in and false is returned
+bool server_routes::select_model(const json & body, server_res_generator & res, std::string & name_out) {
+    name_out.clear();
 
-    if (model_name.empty()) {
-        // No model specified, use fallback
-        return fallback_model_name;
+    if (!model_manager) {
+        return true;
     }
 
-    if (model_manager) {
-        // Multi-model mode: resolve and ensure loaded
-        if (!model_manager->has_model(model_name)) {
-            error_res->status = 404;
-            error_res->data = safe_json_to_str({{"error", format_error_response(
-                string_format("model '%s' not found", model_name.c_str()), ERROR_TYPE_NOT_FOUND)}});
-            return "";
-        }
-
-        // Check if model is loaded, if not try to load
-        auto meta = model_manager->get_meta(model_name);
-        if (!meta.has_value() || !meta->is_ready()) {
-            // Model exists but not loaded - try to load
-            // The actual loading happens in the handler via ensure_model_ready
-        }
-
-        return model_manager->get_meta(model_name)->name;
-    } else {
-        // Single model mode: ignore model field
-        return fallback_model_name;
+    const std::string name = json_value(body, "model", std::string());
+    if (name.empty()) {
+        return true;
     }
+
+    auto info = model_manager->get_meta(name);
+    if (!info.has_value()) {
+        res.status = 404;
+        res.data = safe_json_to_str({{"error", format_error_response(
+            string_format("model '%s' not found", name.c_str()), ERROR_TYPE_NOT_FOUND)}});
+        return false;
+    }
+
+    if (!swap_if_needed_fn(info->name)) {
+        res.status = 503;
+        res.data = safe_json_to_str({{"error", format_error_response(
+            string_format("failed to load model '%s'", info->name.c_str()), ERROR_TYPE_UNAVAILABLE)}});
+        return false;
+    }
+
+    name_out = info->name;
+
+    return true;
 }
 
 void server_routes::init_routes() {
     // IMPORTANT: all lambda functions must start with create_response()
     // this is to ensure that the server_res_generator can handle sleeping case correctly
 
-    // Helper: swap to a model if different from current
+    // the manager owns the swap: it serialises concurrent requests for different
+    // models, tracks the load state and evicts the LRU model when models_max is hit
     swap_if_needed_fn = [this](const std::string & requested_model) {
-        if (requested_model.empty() || !model_manager) return;
-        // If another thread is currently loading the requested model, block
-        // here until it finishes so we don't return an error or kick off a
-        // duplicate swap on top of an in-flight load.
-        model_manager->wait_until_loading_finished(requested_model);
-        auto meta_resolved = model_manager->get_meta(requested_model);
-        if (!meta_resolved.has_value()) return;
-        // Compare by model path instead of name, since the requested name
-        // could be an alias or differ from how model_name was derived at load time
-        if (meta_resolved->model_path == ctx_server_ref.get_current_model_path()) return;
-        common_params swap_params = params;
-        swap_params.model.path = meta_resolved->model_path;
-        // Apply model preset (e.g. --reasoning, --chat-template-kwargs, etc.)
-        auto preset = model_manager->get_preset(requested_model);
-        if (preset.has_value()) {
-            preset->apply_to_params(swap_params);
+        if (requested_model.empty() || !model_manager) {
+            return true;
         }
-        SRV_INF("swapping to model '%s' (path: %s)\n", requested_model.c_str(), swap_params.model.path.c_str());
-        ctx_server_ref.swap_model(swap_params);
-        meta = std::make_unique<server_context_meta>(get_ctx_meta());
+
+        auto info = model_manager->get_meta(requested_model);
+        if (!info.has_value()) {
+            return false;
+        }
+
+        // compare by path, as the requested name can be an alias
+        if (info->model_path == ctx_server_ref.get_current_model_path()) {
+            return true;
+        }
+
+        SRV_INF("swapping to model '%s' (path: %s)\n", requested_model.c_str(), info->model_path.c_str());
+
+        if (!model_manager->ensure_model_ready(requested_model, ctx_server_ref, params)) {
+            SRV_ERR("failed to load model '%s'\n", requested_model.c_str());
+            return false;
+        }
+
+        meta_store(get_ctx_meta());
+
+        return true;
     };
 
     this->get_health = [this](const server_http_req &) {
@@ -6156,7 +6158,7 @@ void server_routes::init_routes() {
             std::unique_lock<std::mutex> lock(mutex_cache);
             res->ok(cached_props);
         } else {
-            res->ok(get_res_props(*meta, params, false));
+            res->ok(get_res_props(*meta_ref(), params, false));
         }
         return res;
     };
@@ -6176,28 +6178,12 @@ void server_routes::init_routes() {
     this->post_infill = [this](const server_http_req & req) {
         auto res = create_response();
 
-        // Model selection for multi-model mode
-        std::string requested_model;
-        if (model_manager) {
-            json body = json::parse(req.body);
-            std::string model_name = json_value(body, "model", std::string());
-            if (!model_name.empty()) {
-                if (!model_manager->has_model(model_name)) {
-                    res->status = 404;
-                    res->data = safe_json_to_str({{"error", format_error_response(
-                        string_format("model '%s' not found", model_name.c_str()), ERROR_TYPE_NOT_FOUND)}});
-                    return res;
-                }
-                auto meta_resolved = model_manager->get_meta(model_name);
-                if (meta_resolved.has_value()) {
-                    requested_model = meta_resolved->name;
-                    meta = std::make_unique<server_context_meta>(get_ctx_meta());
-                }
-            }
-        }
+        json data = json::parse(req.body);
 
-        // Swap to the requested model if different from the currently loaded one
-        swap_if_needed_fn(requested_model);
+        std::string requested_model;
+        if (!select_model(data, *res, requested_model)) {
+            return res;
+        }
 
         // check model compatibility
         std::string err;
@@ -6216,7 +6202,6 @@ void server_routes::init_routes() {
         }
 
         // validate input
-        json data = json::parse(req.body);
         if (data.contains("prompt") && !data.at("prompt").is_string()) {
             // prompt is optional
             res->error(format_error_response("\"prompt\" must be a string", ERROR_TYPE_INVALID_REQUEST));
@@ -6261,7 +6246,7 @@ void server_routes::init_routes() {
             data.at("input_extra"),
             params.n_batch,
             params.n_predict,
-            meta->slot_n_ctx,
+            meta_ref()->slot_n_ctx,
             params.spm_infill,
             tokenized_prompts[0].get_tokens() // TODO: this could maybe be multimodal.
         );
@@ -6282,31 +6267,16 @@ void server_routes::init_routes() {
 
         // Ensure body["model"] is set (for OAI-compat response)
         if (!body.contains("model")) {
-            body["model"] = meta->model_name;
+            body["model"] = meta_ref()->model_name;
         }
 
-        // Model selection for multi-model mode
         std::string requested_model;
-        if (model_manager) {
-            std::string model_name = json_value(body, "model", std::string());
-            if (!model_name.empty()) {
-                if (!model_manager->has_model(model_name)) {
-                    res->status = 404;
-                    res->data = safe_json_to_str({{"error", format_error_response(
-                        string_format("model '%s' not found", model_name.c_str()), ERROR_TYPE_NOT_FOUND)}});
-                    return res;
-                }
-                auto meta_resolved = model_manager->get_meta(model_name);
-                if (meta_resolved.has_value()) {
-                    body["model"] = meta_resolved->name;
-                    requested_model = meta_resolved->name;
-                    meta = std::make_unique<server_context_meta>(get_ctx_meta());
-                }
-            }
+        if (!select_model(body, *res, requested_model)) {
+            return res;
         }
-
-        // Swap to the requested model if different from the currently loaded one
-        swap_if_needed_fn(requested_model);
+        if (!requested_model.empty()) {
+            body["model"] = requested_model;
+        }
 
         return handle_completions_impl(
             req,
@@ -6323,32 +6293,16 @@ void server_routes::init_routes() {
 
         // Ensure body["model"] is set (for OAI-compat response)
         if (!body.contains("model")) {
-            body["model"] = meta->model_name;
+            body["model"] = meta_ref()->model_name;
         }
 
-        // Model selection for multi-model mode
         std::string requested_model;
-        if (model_manager) {
-            std::string model_name = json_value(body, "model", std::string());
-            if (!model_name.empty()) {
-                if (!model_manager->has_model(model_name)) {
-                    res->status = 404;
-                    res->data = safe_json_to_str({{"error", format_error_response(
-                        string_format("model '%s' not found", model_name.c_str()), ERROR_TYPE_NOT_FOUND)}});
-                    return res;
-                }
-                auto meta_resolved = model_manager->get_meta(model_name);
-                if (meta_resolved.has_value()) {
-                    body["model"] = meta_resolved->name;
-                    requested_model = meta_resolved->name;
-                    // Update meta to reflect the resolved model
-                    meta = std::make_unique<server_context_meta>(get_ctx_meta());
-                }
-            }
+        if (!select_model(body, *res, requested_model)) {
+            return res;
         }
-
-        // Swap to the requested model if different from the currently loaded one
-        swap_if_needed_fn(requested_model);
+        if (!requested_model.empty()) {
+            body["model"] = requested_model;
+        }
 
         return handle_completions_impl(
             req,
@@ -6365,38 +6319,22 @@ void server_routes::init_routes() {
 
         // Ensure body["model"] is set (for OAI-compat response)
         if (!body.contains("model")) {
-            body["model"] = meta->model_name;
+            body["model"] = meta_ref()->model_name;
         }
 
-        // Model selection for multi-model mode
         std::string requested_model;
-        if (model_manager) {
-            std::string model_name = json_value(body, "model", std::string());
-            if (!model_name.empty()) {
-                if (!model_manager->has_model(model_name)) {
-                    res->status = 404;
-                    res->data = safe_json_to_str({{"error", format_error_response(
-                        string_format("model '%s' not found", model_name.c_str()), ERROR_TYPE_NOT_FOUND)}});
-                    return res;
-                }
-                auto meta_resolved = model_manager->get_meta(model_name);
-                if (meta_resolved.has_value()) {
-                    body["model"] = meta_resolved->name;
-                    requested_model = meta_resolved->name;
-                    // Update meta to reflect the resolved model
-                    meta = std::make_unique<server_context_meta>(get_ctx_meta());
-                }
-            }
+        if (!select_model(body, *res, requested_model)) {
+            return res;
         }
-
-        // Swap to the requested model if different from the currently loaded one
-        swap_if_needed_fn(requested_model);
+        if (!requested_model.empty()) {
+            body["model"] = requested_model;
+        }
 
         common_chat_session session;
         json body_parsed = oaicompat_chat_params_parse(
             ctx_server.vocab,
             body,
-            meta->chat_params,
+            meta_ref()->chat_params,
             files,
             session);
         return handle_completions_impl(
@@ -6458,37 +6396,22 @@ void server_routes::init_routes() {
 
         // Ensure body["model"] is set (for OAI-compat response)
         if (!body.contains("model")) {
-            body["model"] = meta->model_name;
+            body["model"] = meta_ref()->model_name;
         }
 
-        // Model selection for multi-model mode
         std::string requested_model;
-        if (model_manager) {
-            std::string model_name = json_value(body, "model", std::string());
-            if (!model_name.empty()) {
-                if (!model_manager->has_model(model_name)) {
-                    res->status = 404;
-                    res->data = safe_json_to_str({{"error", format_error_response(
-                        string_format("model '%s' not found", model_name.c_str()), ERROR_TYPE_NOT_FOUND)}});
-                    return res;
-                }
-                auto meta_resolved = model_manager->get_meta(model_name);
-                if (meta_resolved.has_value()) {
-                    body["model"] = meta_resolved->name;
-                    requested_model = meta_resolved->name;
-                    meta = std::make_unique<server_context_meta>(get_ctx_meta());
-                }
-            }
+        if (!select_model(body, *res, requested_model)) {
+            return res;
         }
-
-        // Swap to the requested model if different from the currently loaded one
-        swap_if_needed_fn(requested_model);
+        if (!requested_model.empty()) {
+            body["model"] = requested_model;
+        }
 
         common_chat_session session;
         json body_parsed = oaicompat_chat_params_parse(
             ctx_server.vocab,
             body,
-            meta->chat_params,
+            meta_ref()->chat_params,
             files,
             session);
         return handle_completions_impl(
@@ -6507,38 +6430,22 @@ void server_routes::init_routes() {
     this->post_transcriptions_oai = [this](const server_http_req & req) {
         auto res = create_response();
 
-        // Model selection for multi-model mode
+        const json body_req = json::parse(req.body);
+
         std::string requested_model;
-        if (model_manager) {
-            json body = json::parse(req.body);
-            std::string model_name = json_value(body, "model", std::string());
-            if (!model_name.empty()) {
-                if (!model_manager->has_model(model_name)) {
-                    res->status = 404;
-                    res->data = safe_json_to_str({{"error", format_error_response(
-                        string_format("model '%s' not found", model_name.c_str()), ERROR_TYPE_NOT_FOUND)}});
-                    return res;
-                }
-                auto meta_resolved = model_manager->get_meta(model_name);
-                if (meta_resolved.has_value()) {
-                    requested_model = meta_resolved->name;
-                    meta = std::make_unique<server_context_meta>(get_ctx_meta());
-                }
-            }
+        if (!select_model(body_req, *res, requested_model)) {
+            return res;
         }
 
-        // Swap to the requested model if different from the currently loaded one
-        swap_if_needed_fn(requested_model);
-
-        if (!meta->has_mtmd || !meta->chat_params.allow_audio) {
+        if (!meta_ref()->has_mtmd || !meta_ref()->chat_params.allow_audio) {
             res->error(format_error_response("The current model does not support audio input.", ERROR_TYPE_NOT_SUPPORTED));
             return res;
         }
 
         std::vector<raw_buffer> files;
         json body = convert_transcriptions_to_chatcmpl(
-            json::parse(req.body),
-            meta->chat_params.tmpls.get(),
+            body_req,
+            meta_ref()->chat_params.tmpls.get(),
             req.files,
             files);
         SRV_DBG("%s\n", "Request converted: OpenAI Transcriptions -> OpenAI Chat Completions");
@@ -6547,7 +6454,7 @@ void server_routes::init_routes() {
         json body_parsed = oaicompat_chat_params_parse(
             ctx_server.vocab,
             body,
-            meta->chat_params,
+            meta_ref()->chat_params,
             files,
             session,
             /* allow_media_marker_parts */ true);
@@ -6583,15 +6490,17 @@ void server_routes::init_routes() {
             });
         };
 
+        const auto meta_snap = meta_ref();
+
         // models that answer after the audio hold a conversation, see server-realtime.h
         // live transcription: Voxtral Realtime (no chat), or an "asr" model in a session opened with ?intent=transcription
         const bool live_asr = !ctx_server.asr_prompt.empty() && req.get_param("intent") == "transcription";
         if (ctx_server.mtmd_cap.audio_duplex || (ctx_server.mtmd_cap.audio_stream && ctx_server.mtmd_cap.chat && !live_asr)) {
-            server_realtime_conversation({queue_tasks, queue_results, *meta, params, ctx_server.mctx, ctx_server.mtmd_cap, ctx_server.vocab}, conn);
+            server_realtime_conversation({queue_tasks, queue_results, *meta_snap, params, ctx_server.mctx, ctx_server.mtmd_cap, ctx_server.vocab}, conn);
             return;
         }
 
-        if (!meta->has_audio_stream) {
+        if (!meta_snap->has_audio_stream) {
             send_error_event("The current model does not support realtime transcription.", "invalid_request_error");
             conn.close();
             return;
@@ -6605,7 +6514,7 @@ void server_routes::init_routes() {
             {"type",   "transcription"},
             {"audio",  {{"input", {
                 {"format",          {{"type", "audio/pcm"}, {"rate", model_rate}}},
-                {"transcription",   {{"model", meta->model_name}}},
+                {"transcription",   {{"model", meta_snap->model_name}}},
                 {"turn_detection",  nullptr},
                 {"noise_reduction", nullptr},
             }}}},
@@ -6618,7 +6527,7 @@ void server_routes::init_routes() {
             task.params.sampling          = params.sampling;
             task.params.stream            = true;
             task.params.oaicompat_cmpl_id = session_id;
-            task.params.oaicompat_model   = meta->model_name;
+            task.params.oaicompat_model   = meta_snap->model_name;
             rd.post_task(std::move(task));
         }
 
@@ -6810,37 +6719,22 @@ void server_routes::init_routes() {
 
         // Ensure body["model"] is set (for OAI-compat response)
         if (!body.contains("model")) {
-            body["model"] = meta->model_name;
+            body["model"] = meta_ref()->model_name;
         }
 
-        // Model selection for multi-model mode
         std::string requested_model;
-        if (model_manager) {
-            std::string model_name = json_value(body, "model", std::string());
-            if (!model_name.empty()) {
-                if (!model_manager->has_model(model_name)) {
-                    res->status = 404;
-                    res->data = safe_json_to_str({{"error", format_error_response(
-                        string_format("model '%s' not found", model_name.c_str()), ERROR_TYPE_NOT_FOUND)}});
-                    return res;
-                }
-                auto meta_resolved = model_manager->get_meta(model_name);
-                if (meta_resolved.has_value()) {
-                    body["model"] = meta_resolved->name;
-                    requested_model = meta_resolved->name;
-                    meta = std::make_unique<server_context_meta>(get_ctx_meta());
-                }
-            }
+        if (!select_model(body, *res, requested_model)) {
+            return res;
         }
-
-        // Swap to the requested model if different from the currently loaded one
-        swap_if_needed_fn(requested_model);
+        if (!requested_model.empty()) {
+            body["model"] = requested_model;
+        }
 
         common_chat_session session;
         json body_parsed = oaicompat_chat_params_parse(
             ctx_server.vocab,
             body,
-            meta->chat_params,
+            meta_ref()->chat_params,
             files,
             session);
         return handle_completions_impl(
@@ -6855,28 +6749,10 @@ void server_routes::init_routes() {
     this->post_anthropic_count_tokens = [this](const server_http_req & req) {
         auto res = create_response();
 
-        // Model selection for multi-model mode
         std::string requested_model;
-        if (model_manager) {
-            json body = json::parse(req.body);
-            std::string model_name = json_value(body, "model", std::string());
-            if (!model_name.empty()) {
-                if (!model_manager->has_model(model_name)) {
-                    res->status = 404;
-                    res->data = safe_json_to_str({{"error", format_error_response(
-                        string_format("model '%s' not found", model_name.c_str()), ERROR_TYPE_NOT_FOUND)}});
-                    return res;
-                }
-                auto meta_resolved = model_manager->get_meta(model_name);
-                if (meta_resolved.has_value()) {
-                    requested_model = meta_resolved->name;
-                    meta = std::make_unique<server_context_meta>(get_ctx_meta());
-                }
-            }
+        if (!select_model(json::parse(req.body), *res, requested_model)) {
+            return res;
         }
-
-        // Swap to the requested model if different from the currently loaded one
-        swap_if_needed_fn(requested_model);
 
         return handle_count_tokens(req, TASK_RESPONSE_TYPE_ANTHROPIC);
     };
@@ -6885,36 +6761,19 @@ void server_routes::init_routes() {
     this->post_apply_template = [this](const server_http_req & req) {
         auto res = create_response();
 
-        // Model selection for multi-model mode
-        std::string requested_model;
-        if (model_manager) {
-            json body = json::parse(req.body);
-            std::string model_name = json_value(body, "model", std::string());
-            if (!model_name.empty()) {
-                if (!model_manager->has_model(model_name)) {
-                    res->status = 404;
-                    res->data = safe_json_to_str({{"error", format_error_response(
-                        string_format("model '%s' not found", model_name.c_str()), ERROR_TYPE_NOT_FOUND)}});
-                    return res;
-                }
-                auto meta_resolved = model_manager->get_meta(model_name);
-                if (meta_resolved.has_value()) {
-                    requested_model = meta_resolved->name;
-                    meta = std::make_unique<server_context_meta>(get_ctx_meta());
-                }
-            }
-        }
+        json body = json::parse(req.body);
 
-        // Swap to the requested model if different from the currently loaded one
-        swap_if_needed_fn(requested_model);
+        std::string requested_model;
+        if (!select_model(body, *res, requested_model)) {
+            return res;
+        }
 
         std::vector<raw_buffer> files; // dummy, unused
         common_chat_session session;   // dummy, unused
-        json body = json::parse(req.body);
         json data = oaicompat_chat_params_parse(
             ctx_server.vocab,
             body,
-            meta->chat_params,
+            meta_ref()->chat_params,
             files,
             session);
         res->ok({{ "prompt", std::move(data.at("prompt")) }});
@@ -6982,7 +6841,7 @@ void server_routes::init_routes() {
             std::unique_lock<std::mutex> lock(mutex_cache);
             res->ok(cached_models);
         } else {
-            res->ok(get_res_models(*meta));
+            res->ok(get_res_models(*meta_ref()));
         }
         return res;
     };
@@ -6990,30 +6849,13 @@ void server_routes::init_routes() {
     this->post_tokenize = [this](const server_http_req & req) {
         auto res = create_response();
 
-        // Model selection for multi-model mode
+        const json body = json::parse(req.body);
+
         std::string requested_model;
-        if (model_manager) {
-            json body = json::parse(req.body);
-            std::string model_name = json_value(body, "model", std::string());
-            if (!model_name.empty()) {
-                if (!model_manager->has_model(model_name)) {
-                    res->status = 404;
-                    res->data = safe_json_to_str({{"error", format_error_response(
-                        string_format("model '%s' not found", model_name.c_str()), ERROR_TYPE_NOT_FOUND)}});
-                    return res;
-                }
-                auto meta_resolved = model_manager->get_meta(model_name);
-                if (meta_resolved.has_value()) {
-                    requested_model = meta_resolved->name;
-                    meta = std::make_unique<server_context_meta>(get_ctx_meta());
-                }
-            }
+        if (!select_model(body, *res, requested_model)) {
+            return res;
         }
 
-        // Swap to the requested model if different from the currently loaded one
-        swap_if_needed_fn(requested_model);
-
-        const json body = json::parse(req.body);
         json tokens_response = json::array();
         if (body.count("content") != 0) {
             const bool add_special = json_value(body, "add_special", false);
@@ -7055,30 +6897,12 @@ void server_routes::init_routes() {
     this->post_detokenize = [this](const server_http_req & req) {
         auto res = create_response();
 
-        // Model selection for multi-model mode
-        std::string requested_model;
-        if (model_manager) {
-            json body = json::parse(req.body);
-            std::string model_name = json_value(body, "model", std::string());
-            if (!model_name.empty()) {
-                if (!model_manager->has_model(model_name)) {
-                    res->status = 404;
-                    res->data = safe_json_to_str({{"error", format_error_response(
-                        string_format("model '%s' not found", model_name.c_str()), ERROR_TYPE_NOT_FOUND)}});
-                    return res;
-                }
-                auto meta_resolved = model_manager->get_meta(model_name);
-                if (meta_resolved.has_value()) {
-                    requested_model = meta_resolved->name;
-                    meta = std::make_unique<server_context_meta>(get_ctx_meta());
-                }
-            }
-        }
-
-        // Swap to the requested model if different from the currently loaded one
-        swap_if_needed_fn(requested_model);
-
         const json body = json::parse(req.body);
+
+        std::string requested_model;
+        if (!select_model(body, *res, requested_model)) {
+            return res;
+        }
 
         std::string content;
         if (body.count("tokens") != 0) {
@@ -7091,83 +6915,35 @@ void server_routes::init_routes() {
     };
 
     this->post_embeddings = [this](const server_http_req & req) {
-        // Model selection for multi-model mode
         std::string requested_model;
-        if (model_manager) {
+        {
             auto res = create_response();
-            json body = json::parse(req.body);
-            std::string model_name = json_value(body, "model", std::string());
-            if (!model_name.empty()) {
-                if (!model_manager->has_model(model_name)) {
-                    res->status = 404;
-                    res->data = safe_json_to_str({{"error", format_error_response(
-                        string_format("model '%s' not found", model_name.c_str()), ERROR_TYPE_NOT_FOUND)}});
-                    return res;
-                }
-                auto meta_resolved = model_manager->get_meta(model_name);
-                if (meta_resolved.has_value()) {
-                    requested_model = meta_resolved->name;
-                    meta = std::make_unique<server_context_meta>(get_ctx_meta());
-                }
+            if (!select_model(json::parse(req.body), *res, requested_model)) {
+                return res;
             }
         }
-
-        // Swap to the requested model if different from the currently loaded one
-        swap_if_needed_fn(requested_model);
         return handle_embeddings_impl(req, TASK_RESPONSE_TYPE_NONE);
     };
 
     this->post_embeddings_oai = [this](const server_http_req & req) {
-        // Model selection for multi-model mode
         std::string requested_model;
-        if (model_manager) {
+        {
             auto res = create_response();
-            json body = json::parse(req.body);
-            std::string model_name = json_value(body, "model", std::string());
-            if (!model_name.empty()) {
-                if (!model_manager->has_model(model_name)) {
-                    res->status = 404;
-                    res->data = safe_json_to_str({{"error", format_error_response(
-                        string_format("model '%s' not found", model_name.c_str()), ERROR_TYPE_NOT_FOUND)}});
-                    return res;
-                }
-                auto meta_resolved = model_manager->get_meta(model_name);
-                if (meta_resolved.has_value()) {
-                    requested_model = meta_resolved->name;
-                    meta = std::make_unique<server_context_meta>(get_ctx_meta());
-                }
+            if (!select_model(json::parse(req.body), *res, requested_model)) {
+                return res;
             }
         }
-
-        // Swap to the requested model if different from the currently loaded one
-        swap_if_needed_fn(requested_model);
         return handle_embeddings_impl(req, TASK_RESPONSE_TYPE_OAI_EMBD);
     };
 
     this->post_rerank = [this](const server_http_req & req) {
-        // Model selection for multi-model mode
         std::string requested_model;
-        if (model_manager) {
+        {
             auto res = create_response();
-            json body = json::parse(req.body);
-            std::string model_name = json_value(body, "model", std::string());
-            if (!model_name.empty()) {
-                if (!model_manager->has_model(model_name)) {
-                    res->status = 404;
-                    res->data = safe_json_to_str({{"error", format_error_response(
-                        string_format("model '%s' not found", model_name.c_str()), ERROR_TYPE_NOT_FOUND)}});
-                    return res;
-                }
-                auto meta_resolved = model_manager->get_meta(model_name);
-                if (meta_resolved.has_value()) {
-                    requested_model = meta_resolved->name;
-                    meta = std::make_unique<server_context_meta>(get_ctx_meta());
-                }
+            if (!select_model(json::parse(req.body), *res, requested_model)) {
+                return res;
             }
         }
-
-        // Swap to the requested model if different from the currently loaded one
-        swap_if_needed_fn(requested_model);
         return handle_rerank_impl(req);
     };
 
@@ -7191,12 +6967,12 @@ void server_routes::init_routes() {
         }
 
         const json body = json::parse(req.body);
-        const auto questions = decision.parse_questions(body, meta->has_inp_audio);
+        const auto questions = decision.parse_questions(body, meta_ref()->has_inp_audio);
         const size_t set_size = decision.set_size(questions);
 
         std::vector<raw_buffer> files;
         const json state = decision.prepare_state(decision.parse_state(body, files));
-        if (!files.empty() && (!decision.can_use_images() || !meta->has_inp_image)) {
+        if (!files.empty() && (!decision.can_use_images() || !meta_ref()->has_inp_image)) {
             res->error(format_error_response("This server does not support image input for decisions. For a model that supports it, start it with `--mmproj`", ERROR_TYPE_NOT_SUPPORTED));
             return res;
         }
@@ -7273,7 +7049,7 @@ void server_routes::init_routes() {
         }
 
         res->ok(json{
-            {"model",   meta->model_name},
+            {"model",   meta_ref()->model_name},
             {"answers", answers},
             {"usage",   {
                 {"input_tokens",  n_tokens},
@@ -7453,7 +7229,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_embeddings_impl(cons
         return res;
     }
 
-    if (res_type != TASK_RESPONSE_TYPE_NONE && meta->pooling_type == LLAMA_POOLING_TYPE_NONE) {
+    if (res_type != TASK_RESPONSE_TYPE_NONE && meta_ref()->pooling_type == LLAMA_POOLING_TYPE_NONE) {
         res->error(format_error_response("Pooling type 'none' is not OAI compatible. Please use a different pooling type", ERROR_TYPE_INVALID_REQUEST));
         return res;
     }
@@ -7486,7 +7262,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_embeddings_impl(cons
     // same shapes as tokenize_input_prompts(), plus OAI content: { "content": [ { "type": "text"|"image_url"|"input_audio"|"input_video", ... } ] }
     auto tokenize_entry = [&](const json & p) {
         if (p.is_object() && p.contains("content")) {
-            return tokenize_oai_content_array(ctx_server.vocab, ctx_server.mctx, meta->chat_params, p.at("content"), true, true, ctx_server.init_opt);
+            return tokenize_oai_content_array(ctx_server.vocab, ctx_server.mctx, meta_ref()->chat_params, p.at("content"), true, true, ctx_server.init_opt);
         }
         return tokenize_input_subprompt(ctx_server.vocab, ctx_server.mctx, p, true, true, ctx_server.init_opt);
     };
@@ -7516,8 +7292,8 @@ std::unique_ptr<server_res_generator> server_routes::handle_embeddings_impl(cons
     int embd_normalize = params.embd_normalize;
     if (body.count("embd_normalize") != 0) {
         embd_normalize = body.at("embd_normalize").get<int>();
-        if (meta->pooling_type == LLAMA_POOLING_TYPE_NONE) {
-            SRV_DBG("embd_normalize is not supported by pooling type %d, ignoring it\n", meta->pooling_type);
+        if (meta_ref()->pooling_type == LLAMA_POOLING_TYPE_NONE) {
+            SRV_DBG("embd_normalize is not supported by pooling type %d, ignoring it\n", meta_ref()->pooling_type);
         }
     }
 
@@ -7559,7 +7335,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_embeddings_impl(cons
 
     // write JSON response
     json root = res_type == TASK_RESPONSE_TYPE_OAI_EMBD
-        ? format_embeddings_response_oaicompat(body, meta->model_name, responses, use_base64)
+        ? format_embeddings_response_oaicompat(body, meta_ref()->model_name, responses, use_base64)
         : json(responses);
     res->ok(root);
     return res;
@@ -7703,7 +7479,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_rerank_impl(const se
     // write JSON response
     json root = format_response_rerank(
         body,
-        meta->model_name,
+        meta_ref()->model_name,
         responses,
         is_tei_format,
         documents,
@@ -7747,7 +7523,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_tts_impl(const serve
         char buf[512];
         return mtmd_gen_audio_g2p(ctx_server.mctx, word.c_str(), buf, sizeof(buf)) > 0 ? std::string(buf) : std::string();
     };
-    const std::string tts_prompt = raw_prompt ? std::string() : common_chat_get_tts_prompt(meta->chat_params.tmpls.get(), prompt, lang, voice, g2p);
+    const std::string tts_prompt = raw_prompt ? std::string() : common_chat_get_tts_prompt(meta_ref()->chat_params.tmpls.get(), prompt, lang, voice, g2p);
     // a model with predefined voices only speaks with one of them
     mtmd::bitmap_ptr voice_ref;
     if (!voice.empty() && info.n_voices > 0) {
@@ -7939,7 +7715,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_count_tokens(const s
     json body_parsed = oaicompat_chat_params_parse(
             ctx_server.vocab,
             body,
-            meta->chat_params,
+            meta_ref()->chat_params,
             files,
             session);
     json prompt = body_parsed.at("prompt");
@@ -7966,8 +7742,8 @@ void server_routes::update_cached_responses(bool is_sleeping) {
     std::unique_lock<std::mutex> lock(mutex_cache);
 
     if (is_sleeping) {
-        cached_models  = get_res_models(*meta);
-        cached_props   = get_res_props(*meta, params, true);
+        cached_models  = get_res_models(*meta_ref());
+        cached_props   = get_res_props(*meta_ref(), params, true);
         cached_metrics = ctx_server.get_metrics();
 
         should_reset_buckets = false;

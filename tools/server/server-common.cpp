@@ -2575,6 +2575,9 @@ void server_role::notify_to_router(const std::string & state, const json & paylo
 // Model cache: fill the OS page cache for a GGUF file so model swapping is fast
 //
 
+// upper bound on how much of a model file is pulled into the page cache
+static const size_t CACHE_MODEL_FILE_MAX = (size_t) 4ULL * 1024 * 1024 * 1024;
+
 static bool cache_model_file_impl(const std::string & path) {
     FILE * file = ggml_fopen(path.c_str(), "rb");
     if (!file) {
@@ -2595,6 +2598,11 @@ static bool cache_model_file_impl(const std::string & path) {
 
     SRV_INF("caching GGUF file '%s' (%zu MiB)\n", path.c_str(), file_size / (1024 * 1024));
 
+    // reading the whole file would evict the page cache it is meant to warm
+    const size_t cache_size = std::min(file_size, CACHE_MODEL_FILE_MAX);
+
+    bool ok = false;
+
 #if defined(_WIN32)
     {
         HANDLE hFile = (HANDLE)_get_osfhandle(_fileno(file));
@@ -2612,10 +2620,11 @@ static bool cache_model_file_impl(const std::string & path) {
                 if (pPrefetchVirtualMemory) {
                     WIN32_MEMORY_RANGE_ENTRY range;
                     range.VirtualAddress = addr;
-                    range.NumberOfBytes = (SIZE_T)std::min(file_size, (size_t)4ULL * 1024 * 1024 * 1024); // cap at 4 GiB
+                    range.NumberOfBytes = (SIZE_T) cache_size;
                     pPrefetchVirtualMemory(GetCurrentProcess(), 1, &range, 0);
                 }
 #endif
+                ok = true;
                 UnmapViewOfFile(addr);
             }
             CloseHandle(hMapping);
@@ -2623,29 +2632,30 @@ static bool cache_model_file_impl(const std::string & path) {
     }
 #else
     {
-        int fd = fileno(file);
-        // mmap the file
-        void * addr = mmap(NULL, file_size, PROT_READ, MAP_SHARED, fd, 0);
+        int flags = MAP_SHARED;
+#ifdef MAP_POPULATE
+        // read the pages eagerly, instead of mapping twice
+        flags |= MAP_POPULATE;
+#endif
+        const int fd = fileno(file);
+        void * addr = mmap(NULL, cache_size, PROT_READ, flags, fd, 0);
         if (addr != MAP_FAILED) {
-#ifdef __linux__
-            // On Linux, use MAP_POPULATE to eagerly read pages
-            munmap(addr, file_size);
-            addr = mmap(NULL, file_size, PROT_READ, MAP_SHARED | MAP_POPULATE, fd, 0);
-#endif
-            if (addr != MAP_FAILED) {
-                // madvise(POSIX_MADV_WILLNEED) to tell the kernel we want these pages
-#ifdef POSIX_MADV_WILLNEED
-                madvise(addr, file_size, POSIX_MADV_WILLNEED);
-#endif
-                munmap(addr, file_size);
-            }
+            posix_madvise(addr, cache_size, POSIX_MADV_WILLNEED);
+            munmap(addr, cache_size);
+            ok = true;
+        } else {
+            SRV_WRN("failed to map GGUF file '%s' for caching: %s\n", path.c_str(), strerror(errno));
         }
     }
 #endif
 
     fclose(file);
-    SRV_INF("caching GGUF file '%s' done\n", path.c_str());
-    return true;
+
+    if (ok) {
+        SRV_INF("caching GGUF file '%s' done\n", path.c_str());
+    }
+
+    return ok;
 }
 
 bool cache_model_file(const std::string & path) {

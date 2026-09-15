@@ -3849,6 +3849,9 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         {"--kv-cache-mode"}, "MODE",
         string_format("KV cache strategy for multi-model support: \"pool\" (pre-allocated per-model, default) or \"realloc\" (reallocate on swap)"),
         [](common_params & params, const std::string & value) {
+            if (value != "pool" && value != "realloc") {
+                throw std::invalid_argument(string_format("invalid kv cache mode: %s", value.c_str()));
+            }
             params.kv_cache_mode = value;
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_KV_CACHE_MODE"));

@@ -7,6 +7,7 @@
 #include "json.h"
 
 #include <cstddef>
+#include <atomic>
 #include <memory>
 #include <mutex>
 #include <set>
@@ -142,9 +143,19 @@ struct server_routes {
     void init_routes();
     void set_model_manager(server_model_manager * mm) { model_manager = mm; }
 
-    // note: this is not thread-safe and can only when ctx_http.is_ready is false
     void update_meta(const server_context & ctx_server) {
-        this->meta = std::make_unique<server_context_meta>(ctx_server.get_meta());
+        meta_store(ctx_server.get_meta());
+    }
+
+    // a model swap can replace the metadata while another request reads it, so
+    // readers take a snapshot and writers publish a new one
+    std::shared_ptr<const server_context_meta> meta_ref() const {
+        return std::atomic_load(&meta);
+    }
+
+    void meta_store(server_context_meta m) {
+        std::atomic_store(&meta, std::shared_ptr<const server_context_meta>(
+                    std::make_shared<const server_context_meta>(std::move(m))));
     }
 
     // handlers using lambda function, so that they can capture `this` without `std::bind`
@@ -199,8 +210,8 @@ private:
     std::unique_ptr<server_res_generator> handle_tts_impl(const server_http_req & req, json body);
     std::unique_ptr<server_res_generator> handle_count_tokens(const server_http_req & req, task_response_type res_type);
 
-    // using unique_ptr to allow late initialization of const
-    std::unique_ptr<const server_context_meta> meta;
+    // late-initialized; always read through meta_ref() / written through meta_store()
+    std::shared_ptr<const server_context_meta> meta;
 
     const common_params & params;
     server_context_impl & ctx_server;
@@ -213,7 +224,11 @@ private:
     server_response & queue_results;
     std::unique_ptr<server_res_generator> create_response(bool bypass_sleep = false);
 
-    std::function<void(const std::string &)> swap_if_needed_fn;
+    // resolves the "model" field of a request; fills res and returns false when unknown
+    bool select_model(const json & body, server_res_generator & res, std::string & name_out);
+
+    // makes the requested model the loaded one; false when it could not be loaded
+    std::function<bool(const std::string &)> swap_if_needed_fn;
 
     // cached responses, to be used during sleep
     std::mutex     mutex_cache;
