@@ -170,7 +170,7 @@ bool server_model_manager::load_locked(std::unique_lock<std::mutex> & lk, const 
     bool success;
     {
         std::lock_guard<std::mutex> lk_ctx(mutex_ctx);
-        success = ctx.swap_model(params);
+        success = ctx.post_swap(params);
     }
     lk.lock();
 

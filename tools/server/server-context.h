@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <atomic>
 #include <memory>
+#include <shared_mutex>
 #include <mutex>
 #include <set>
 
@@ -84,8 +85,11 @@ struct server_context {
     // Blocks until all slots are idle before destroying
     void unload_current_model();
 
-    // Post a model swap task to the queue (async, non-blocking)
-    void post_swap(const common_params & params);
+    // swap the model from the main loop; blocks until the swap is done
+    bool post_swap(const common_params & params);
+
+    // pin the loaded model while a handler uses it; a swap waits for these to drain
+    std::shared_lock<std::shared_mutex> lock_model_use();
 
     // Check if a model is currently loaded
     bool has_model_loaded() const;
@@ -195,7 +199,10 @@ struct server_routes {
     json get_model_info() const;
 
 private:
+    // the caller passes its own response, so the model pin taken by select_model
+    // stays with the request instead of being dropped here
     std::unique_ptr<server_res_generator> handle_completions_impl(
+            std::unique_ptr<server_res_generator> res,
             const server_http_req & req,
             server_task_type type,
             const json & data,
@@ -205,8 +212,8 @@ private:
     std::unique_ptr<server_res_generator> handle_slots_save(const server_http_req & req, int id_slot);
     std::unique_ptr<server_res_generator> handle_slots_restore(const server_http_req & req, int id_slot);
     std::unique_ptr<server_res_generator> handle_slots_erase(const server_http_req &, int id_slot);
-    std::unique_ptr<server_res_generator> handle_embeddings_impl(const server_http_req & req, task_response_type res_type);
-    std::unique_ptr<server_res_generator> handle_rerank_impl(const server_http_req & req);
+    std::unique_ptr<server_res_generator> handle_embeddings_impl(std::unique_ptr<server_res_generator> res, const server_http_req & req, task_response_type res_type);
+    std::unique_ptr<server_res_generator> handle_rerank_impl(std::unique_ptr<server_res_generator> res, const server_http_req & req);
     std::unique_ptr<server_res_generator> handle_tts_impl(const server_http_req & req, json body);
     std::unique_ptr<server_res_generator> handle_count_tokens(const server_http_req & req, task_response_type res_type);
 

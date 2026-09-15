@@ -79,6 +79,12 @@ public:
         return sleeping;
     }
 
+    // false before start_loop() is entered and after it returns
+    bool is_running() {
+        std::unique_lock<std::mutex> lock(mutex_tasks);
+        return running;
+    }
+
     // end the start_loop routine
     void terminate();
 

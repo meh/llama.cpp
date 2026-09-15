@@ -34,6 +34,7 @@
 #include <memory>
 #include <filesystem>
 #include <fstream>
+#include <shared_mutex>
 #include <mutex>
 #include <random>
 #include <thread>
@@ -1176,9 +1177,13 @@ private:
     // Guards model-lifetime mutations (destroy/load_model) against meta reads
     // from handler threads (get_meta). Recursive because swap_model() and the
     // SWAP task handler hold it across nested destroy() + load_model() calls.
-    // Known latent races NOT covered: handler-thread tokenize against unload,
-    // and dangling chat_params reference in cached meta after swap.
     mutable std::recursive_mutex model_mtx;
+
+    // Held shared by handler threads while they use the model (tokenize, build
+    // tasks) and exclusively by the SWAP task, which runs in the main loop.
+    // A reader must never wait on the main loop while holding it, so handlers
+    // drop it as soon as their tasks are posted.
+    std::shared_mutex model_use_mtx;
 
     void destroy() {
         std::lock_guard<std::recursive_mutex> lk(model_mtx);
@@ -3517,7 +3522,20 @@ private:
                 } break;
             case SERVER_TASK_TYPE_SWAP:
                 {
+                    // the swap tears the model down, so it must not run while a slot decodes
+                    const bool busy = std::any_of(slots.begin(), slots.end(),
+                            [](const server_slot & slot) { return slot.is_processing(); });
+                    if (busy) {
+                        SRV_DBG("slots are busy, defer swap task, id_task = %d\n", task.id);
+                        queue_tasks.defer(std::move(task));
+                        break;
+                    }
+
                     SRV_INF("swapping model: %s\n", task.swap_params.model.get_name().c_str());
+
+                    // wait for the handler threads still using the model; they do not
+                    // wait on the main loop while holding this, so it cannot deadlock
+                    std::unique_lock<std::shared_mutex> lk_use(model_use_mtx);
 
                     // Hold model_mtx across unload+load so concurrent get_meta()
                     // readers can't observe the empty window between them.
@@ -5344,10 +5362,31 @@ void server_context::unload_current_model() {
     impl->unload_current_model();
 }
 
-void server_context::post_swap(const common_params & params) {
+std::shared_lock<std::shared_mutex> server_context::lock_model_use() {
+    return std::shared_lock<std::shared_mutex>(impl->model_use_mtx);
+}
+
+bool server_context::post_swap(const common_params & params) {
+    // at startup the main loop is not up yet, and nothing can decode either,
+    // so there is no one to run the task and no race to avoid
+    if (!impl->queue_tasks.is_running()) {
+        return impl->swap_model(params);
+    }
+
     server_task task(SERVER_TASK_TYPE_SWAP);
+    task.id = impl->queue_tasks.get_new_id();
     task.swap_params = params;
+
+    const int id_task = task.id;
+
+    impl->queue_results.add_waiting_task_id(id_task);
     impl->queue_tasks.post(std::move(task));
+
+    // the main loop runs the swap once the slots are idle, so nothing can decode through it
+    server_task_result_ptr result = impl->queue_results.recv(id_task);
+    impl->queue_results.remove_waiting_task_id(id_task);
+
+    return result && !result->is_error();
 }
 
 bool server_context::has_model_loaded() const {
@@ -5452,6 +5491,22 @@ server_context_meta server_context::get_meta() const {
 struct server_res_generator : server_res_spipe {
     server_response_reader rd;
     server_queue * queue_awake = nullptr; // set while this response keeps the server awake
+
+    // pins the loaded model for the model-dependent part of the handler
+    std::shared_lock<std::shared_mutex> model_lock;
+
+    void lock_model(server_context & ctx) {
+        model_lock = ctx.lock_model_use();
+    }
+
+    // must be called before waiting on results, or the swap task and this
+    // handler wait on each other
+    void unlock_model() {
+        if (model_lock.owns_lock()) {
+            model_lock.unlock();
+        }
+    }
+
     server_res_generator(server_queue & queue_tasks, server_response & queue_results, int sleep_idle_seconds, bool bypass_sleep = false)
             : rd(queue_tasks, queue_results, HTTP_POLLING_SECONDS) {
         // fast path in case sleeping is disabled
@@ -5489,6 +5544,7 @@ void server_context::set_video_decoder(const mtmd_helper_video_decoder * decoder
 //
 
 std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
+            std::unique_ptr<server_res_generator> res,
             const server_http_req & req,
             server_task_type type,
             const json & data,
@@ -5497,7 +5553,6 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
             const common_chat_session & chat_session) {
     GGML_ASSERT(type == SERVER_TASK_TYPE_COMPLETION || type == SERVER_TASK_TYPE_INFILL);
 
-    auto res = create_response();
     auto completion_id = gen_chatcmplid();
     auto & rd = res->rd;
     auto & params = this->params;
@@ -5578,6 +5633,8 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
         }
 
         rd.post_tasks(std::move(tasks), chat_session);
+        // the main loop owns the tasks now; the pin must go before waiting on them
+        res->unlock_model();
     } catch (const std::exception & e) {
         res->error(format_error_response(e.what(), ERROR_TYPE_INVALID_REQUEST));
         return res;
@@ -5940,11 +5997,14 @@ bool server_routes::select_model(const json & body, server_res_generator & res, 
     name_out.clear();
 
     if (!model_manager) {
+        // single model, nothing can swap it out
         return true;
     }
 
     const std::string name = json_value(body, "model", std::string());
     if (name.empty()) {
+        // no model asked for, so just pin whatever is loaded
+        res.lock_model(ctx_server_ref);
         return true;
     }
 
@@ -5956,16 +6016,34 @@ bool server_routes::select_model(const json & body, server_res_generator & res, 
         return false;
     }
 
-    if (!swap_if_needed_fn(info->name)) {
-        res.status = 503;
-        res.data = safe_json_to_str({{"error", format_error_response(
-            string_format("failed to load model '%s'", info->name.c_str()), ERROR_TYPE_UNAVAILABLE)}});
-        return false;
+    // the swap waits for the readers to drain, so the pin must not be held across it
+    for (int attempt = 0; attempt < 32; attempt++) {
+        if (!swap_if_needed_fn(info->name)) {
+            res.status = 503;
+            res.data = safe_json_to_str({{"error", format_error_response(
+                string_format("failed to load model '%s'", info->name.c_str()), ERROR_TYPE_UNAVAILABLE)}});
+            return false;
+        }
+
+        res.lock_model(ctx_server_ref);
+
+        if (ctx_server_ref.get_current_model_path() == info->model_path) {
+            name_out = info->name;
+            return true;
+        }
+
+        // another request swapped it out in between, so try again
+        res.unlock_model();
+
+        // back off, else requests for two models can keep taking it from each other
+        std::this_thread::sleep_for(std::chrono::milliseconds(std::min(attempt + 1, 20)));
     }
 
-    name_out = info->name;
+    res.status = 503;
+    res.data = safe_json_to_str({{"error", format_error_response(
+        string_format("model '%s' keeps being swapped out", info->name.c_str()), ERROR_TYPE_UNAVAILABLE)}});
 
-    return true;
+    return false;
 }
 
 void server_routes::init_routes() {
@@ -6253,6 +6331,7 @@ void server_routes::init_routes() {
 
         std::vector<raw_buffer> files; // dummy
         return handle_completions_impl(
+            std::move(res),
             req,
             SERVER_TASK_TYPE_INFILL,
             data,
@@ -6279,6 +6358,7 @@ void server_routes::init_routes() {
         }
 
         return handle_completions_impl(
+            std::move(res),
             req,
             SERVER_TASK_TYPE_COMPLETION,
             body,
@@ -6305,6 +6385,7 @@ void server_routes::init_routes() {
         }
 
         return handle_completions_impl(
+            std::move(res),
             req,
             SERVER_TASK_TYPE_COMPLETION,
             body,
@@ -6338,6 +6419,7 @@ void server_routes::init_routes() {
             files,
             session);
         return handle_completions_impl(
+            std::move(res),
             req,
             SERVER_TASK_TYPE_COMPLETION,
             body_parsed,
@@ -6415,6 +6497,7 @@ void server_routes::init_routes() {
             files,
             session);
         return handle_completions_impl(
+            std::move(res),
             req,
             SERVER_TASK_TYPE_COMPLETION,
             body_parsed,
@@ -6459,6 +6542,7 @@ void server_routes::init_routes() {
             session,
             /* allow_media_marker_parts */ true);
         return handle_completions_impl(
+            std::move(res),
             req,
             SERVER_TASK_TYPE_COMPLETION,
             body_parsed,
@@ -6738,6 +6822,7 @@ void server_routes::init_routes() {
             files,
             session);
         return handle_completions_impl(
+            std::move(res),
             req,
             SERVER_TASK_TYPE_COMPLETION,
             body_parsed,
@@ -6915,36 +7000,36 @@ void server_routes::init_routes() {
     };
 
     this->post_embeddings = [this](const server_http_req & req) {
+        auto res = create_response();
+
         std::string requested_model;
-        {
-            auto res = create_response();
-            if (!select_model(json::parse(req.body), *res, requested_model)) {
-                return res;
-            }
+        if (!select_model(json::parse(req.body), *res, requested_model)) {
+            return res;
         }
-        return handle_embeddings_impl(req, TASK_RESPONSE_TYPE_NONE);
+
+        return handle_embeddings_impl(std::move(res), req, TASK_RESPONSE_TYPE_NONE);
     };
 
     this->post_embeddings_oai = [this](const server_http_req & req) {
+        auto res = create_response();
+
         std::string requested_model;
-        {
-            auto res = create_response();
-            if (!select_model(json::parse(req.body), *res, requested_model)) {
-                return res;
-            }
+        if (!select_model(json::parse(req.body), *res, requested_model)) {
+            return res;
         }
-        return handle_embeddings_impl(req, TASK_RESPONSE_TYPE_OAI_EMBD);
+
+        return handle_embeddings_impl(std::move(res), req, TASK_RESPONSE_TYPE_OAI_EMBD);
     };
 
     this->post_rerank = [this](const server_http_req & req) {
+        auto res = create_response();
+
         std::string requested_model;
-        {
-            auto res = create_response();
-            if (!select_model(json::parse(req.body), *res, requested_model)) {
-                return res;
-            }
+        if (!select_model(json::parse(req.body), *res, requested_model)) {
+            return res;
         }
-        return handle_rerank_impl(req);
+
+        return handle_rerank_impl(std::move(res), req);
     };
 
     this->post_tts = [this](const server_http_req & req) {
@@ -7222,8 +7307,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_slots_erase(const se
     return res;
 }
 
-std::unique_ptr<server_res_generator> server_routes::handle_embeddings_impl(const server_http_req & req, task_response_type res_type) {
-    auto res = create_response();
+std::unique_ptr<server_res_generator> server_routes::handle_embeddings_impl(std::unique_ptr<server_res_generator> res, const server_http_req & req, task_response_type res_type) {
     if (!params.embedding) {
         res->error(format_error_response("This server does not support embeddings. Start it with `--embeddings`", ERROR_TYPE_NOT_SUPPORTED));
         return res;
@@ -7315,6 +7399,8 @@ std::unique_ptr<server_res_generator> server_routes::handle_embeddings_impl(cons
             tasks.push_back(std::move(task));
         }
         rd.post_tasks(std::move(tasks));
+        // the main loop owns the tasks now; the pin must go before waiting on them
+        res->unlock_model();
     }
 
     // wait for the results
@@ -7341,8 +7427,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_embeddings_impl(cons
     return res;
 }
 
-std::unique_ptr<server_res_generator> server_routes::handle_rerank_impl(const server_http_req & req) {
-    auto res = create_response();
+std::unique_ptr<server_res_generator> server_routes::handle_rerank_impl(std::unique_ptr<server_res_generator> res, const server_http_req & req) {
     if (!params.embedding || params.pooling_type != LLAMA_POOLING_TYPE_RANK) {
         res->error(format_error_response("This server does not support reranking. Start it with `--reranking`", ERROR_TYPE_NOT_SUPPORTED));
         return res;
@@ -7458,6 +7543,8 @@ std::unique_ptr<server_res_generator> server_routes::handle_rerank_impl(const se
             tasks.push_back(std::move(task));
         }
         rd.post_tasks(std::move(tasks));
+        // the main loop owns the tasks now; the pin must go before waiting on them
+        res->unlock_model();
     }
 
     // wait for the results
