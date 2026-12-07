@@ -1174,6 +1174,14 @@ private:
 
     bool sleeping = false;
 
+    // Set by unload_current_model(). It also sets `sleeping` (so the destructor
+    // and the idle-sleep path see the model as gone), but unlike a sleep the next
+    // load may be a different model, so it must not be treated as a resume.
+    bool unloaded = false;
+
+    // the queue callbacks are registered once; init() runs again after a swap
+    bool queue_wired = false;
+
     int64_t t_last_load_progress_ms = 0;
     // Guards model-lifetime mutations (destroy/load_model) against meta reads
     // from handler threads (get_meta). Recursive because swap_model() and the
@@ -1207,7 +1215,11 @@ private:
     }
 
     void handle_sleeping_state(bool new_state) {
-        GGML_ASSERT(sleeping != new_state);
+        if (sleeping == new_state) {
+            // unload_current_model() already tore the model down before the queue
+            // went idle, or a swap already loaded one: nothing to do
+            return;
+        }
         if (new_state) {
             if (callback_state) {
                 callback_state(SERVER_STATE_SLEEPING, {});
@@ -1269,7 +1281,8 @@ private:
         load_progress_data load_progress_mmproj(this, "mmproj_model");
         load_progress_data load_progress_spec  (this, "spec_model");
 
-        const bool is_resume = sleeping;
+        // after an explicit unload this is a fresh load, possibly of another model
+        const bool is_resume = sleeping && !unloaded;
 
         params_base = params;
         const auto output_limits = server_output_limits(params_base);
@@ -1717,6 +1730,10 @@ private:
         params = params_base;
 
         if (!is_resume) {
+            // the model is loaded again, so the unload/sleep state no longer applies;
+            // init() rebuilds the per-model state (chat template, modalities)
+            sleeping = false;
+            unloaded = false;
             return init();
         }
 
@@ -1813,26 +1830,30 @@ private:
 
         destroy();
         sleeping = true;  // prevent destructor from calling destroy() again
+        unloaded = true;  // but the next load_model() is not a resume
         SRV_INF("%s", "model unloaded\n");
     }
 
-    // unlike load_model(), this is only called once during initialization
+    // called on every non-resume load: at startup and after each model swap
     bool init() {
         GGML_ASSERT(ctx_tgt   != nullptr);
         GGML_ASSERT(model_tgt != nullptr);
 
         GGML_ASSERT(!sleeping);
 
-        // wiring up server queues
-        queue_tasks.on_new_task([this](server_task && task, bool is_yielding) {
-            return process_single_task(std::move(task), is_yielding);
-        });
-        queue_tasks.on_update_slots([this]() {
-            update_slots();
-        });
-        queue_tasks.on_sleeping_state([this](bool sleeping) {
-            handle_sleeping_state(sleeping);
-        });
+        // wiring up server queues; on_sleeping_state appends, so only do it once
+        if (!queue_wired) {
+            queue_tasks.on_new_task([this](server_task && task, bool is_yielding) {
+                return process_single_task(std::move(task), is_yielding);
+            });
+            queue_tasks.on_update_slots([this]() {
+                update_slots();
+            });
+            queue_tasks.on_sleeping_state([this](bool sleeping) {
+                handle_sleeping_state(sleeping);
+            });
+            queue_wired = true;
+        }
 
         metrics.init();
 
