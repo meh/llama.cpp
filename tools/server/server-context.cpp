@@ -5509,6 +5509,8 @@ server_context_meta server_context::get_meta() const {
         /* model_n_params          */ llama_model_n_params(impl->model_tgt),
         /* model_size              */ llama_model_size(impl->model_tgt),
         /* model_ftype             */ ftype_name,
+
+        /* model_params            */ std::make_shared<const common_params>(impl->params_base),
     };
 }
 
@@ -5631,10 +5633,11 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
             task.id = rd.get_new_id();
 
             task.tokens = std::move(inputs[i]);
+            const auto meta_snap = meta_ref();
             task.params = server_schema::eval_llama_cmpl_schema(
                     ctx_server.vocab,
-                    params,
-                    meta_ref()->logit_bias_eog,
+                    params_for(*meta_snap),
+                    meta_snap->logit_bias_eog,
                     data);
 
             task.apply_chat_session(chat_session);
@@ -6262,7 +6265,8 @@ void server_routes::init_routes() {
             std::unique_lock<std::mutex> lock(mutex_cache);
             res->ok(cached_props);
         } else {
-            res->ok(get_res_props(*meta_ref(), params, false));
+            const auto meta_snap = meta_ref();
+            res->ok(get_res_props(*meta_snap, params_for(*meta_snap), false));
         }
         return res;
     };
@@ -6349,7 +6353,7 @@ void server_routes::init_routes() {
             data.at("input_suffix"),
             data.at("input_extra"),
             params.n_batch,
-            params.n_predict,
+            params_for(*meta_ref()).n_predict,
             meta_ref()->slot_n_ctx,
             params.spm_infill,
             tokenized_prompts[0].get_tokens() // TODO: this could maybe be multimodal.
@@ -6634,7 +6638,7 @@ void server_routes::init_routes() {
         {
             server_task task(SERVER_TASK_TYPE_TRANSCRIBE_RT);
             task.id = rd.get_new_id();
-            task.params.sampling          = params.sampling;
+            task.params.sampling          = params_for(*meta_snap).sampling;
             task.params.stream            = true;
             task.params.oaicompat_cmpl_id = session_id;
             task.params.oaicompat_model   = meta_snap->model_name;
@@ -7623,7 +7627,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_tts_impl(const serve
     const bool pcm16 = response_format == "pcm16";
 
     server_task task(SERVER_TASK_TYPE_TTS);
-    server_schema::eval_tts_schema(params, task, body);
+    server_schema::eval_tts_schema(params_for(*meta_ref()), task, body);
     const bool stream = task.params.stream;
     // a model with a "tts" chat template (e.g. LFM3-Audio) speaks the prompt rendered from it
     const std::string lang       = json_value(body, "lang", params.tts_lang);
@@ -7856,7 +7860,8 @@ void server_routes::update_cached_responses(bool is_sleeping) {
 
     if (is_sleeping) {
         cached_models  = get_res_models(*meta_ref());
-        cached_props   = get_res_props(*meta_ref(), params, true);
+        const auto meta_snap = meta_ref();
+        cached_props   = get_res_props(*meta_snap, params_for(*meta_snap), true);
         cached_metrics = ctx_server.get_metrics();
 
         should_reset_buckets = false;

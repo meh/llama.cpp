@@ -62,6 +62,11 @@ struct server_context_meta {
     uint64_t model_n_params;
     uint64_t model_size;
     std::string model_ftype;
+
+    // the params the loaded model was started with: the global args overlaid with
+    // its own per-model preset. Requests take their defaults from these, so that
+    // e.g. a --temp in a model's -- block applies to that model only
+    std::shared_ptr<const common_params> model_params;
 };
 
 using server_state_callback_t = std::function<void(server_state, json /* payload */)>;
@@ -155,6 +160,12 @@ struct server_routes {
     // readers take a snapshot and writers publish a new one
     std::shared_ptr<const server_context_meta> meta_ref() const {
         return std::atomic_load(&meta);
+    }
+
+    // the defaults for a request to the model described by the meta snapshot,
+    // falling back to the global args when no model has been loaded yet
+    const common_params & params_for(const server_context_meta & m) const {
+        return m.model_params ? *m.model_params : params;
     }
 
     void meta_store(server_context_meta m) {
